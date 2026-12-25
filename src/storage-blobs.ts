@@ -109,8 +109,15 @@ export interface UpdateBlobReclaim {
     payload?: Uint8Array;
 }
 
+/** How many blobs deleteUpdateBlobs works on at once. */
+const RECLAIM_CONCURRENCY = 8;
+
 /**
- * Deletes reclaimed update blobs whose pointers are gone, in parallel.
+ * Deletes reclaimed update blobs whose pointers are gone, a few at a time.
+ *
+ * Takes the entries out of `blobs`: each holds a payload of about 1 MB or
+ * more, which must be collectable as soon as its own blob is dealt with
+ * rather than once the slowest request of the whole batch settles.
  *
  * A writer whose ack was lost re-sends its pointer write on reconnect,
  * which re-creates a deleted pointer under the same id, possibly while
@@ -126,21 +133,29 @@ export interface UpdateBlobReclaim {
  * 404 from a double delete) only leaves an orphan, never fails the cycle.
  */
 export async function deleteUpdateBlobs(storage: FirebaseStorage, blobs: UpdateBlobReclaim[]): Promise<void> {
-    await Promise.all(blobs.map(async ({ path: blobPath, pointer, payload }) => {
-        try {
-            await deleteObject(ref(storage, blobPath));
-        } catch (err) {
-            console.warn(`Failed to delete update blob ${blobPath}`, err);
-            return;
+    const reclaimNext = async (): Promise<void> => {
+        for (let blob = blobs.shift(); blob !== undefined; blob = blobs.shift()) {
+            await deleteUpdateBlob(storage, blob);
         }
-        if (pointer === undefined || payload === undefined) return;
-        try {
-            if ((await getDocFromServer(pointer)).exists()) {
-                console.warn(`Update pointer ${pointer.id} was re-sent after its blob was reclaimed; uploading it again`);
-                await uploadBlob(storage, blobPath, payload);
-            }
-        } catch (err) {
-            console.warn(`Failed to check update blob ${blobPath} for a re-sent pointer`, err);
+    };
+    await Promise.all(Array.from({ length: Math.min(RECLAIM_CONCURRENCY, blobs.length) }, reclaimNext));
+}
+
+/** Deletes one blob for deleteUpdateBlobs; never rejects. */
+async function deleteUpdateBlob(storage: FirebaseStorage, { path: blobPath, pointer, payload }: UpdateBlobReclaim): Promise<void> {
+    try {
+        await deleteObject(ref(storage, blobPath));
+    } catch (err) {
+        console.warn(`Failed to delete update blob ${blobPath}`, err);
+        return;
+    }
+    if (pointer === undefined || payload === undefined) return;
+    try {
+        if ((await getDocFromServer(pointer)).exists()) {
+            console.warn(`Update pointer ${pointer.id} was re-sent after its blob was reclaimed; uploading it again`);
+            await uploadBlob(storage, blobPath, payload);
         }
-    }));
+    } catch (err) {
+        console.warn(`Failed to check update blob ${blobPath} for a re-sent pointer`, err);
+    }
 }

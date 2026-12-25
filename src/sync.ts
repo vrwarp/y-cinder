@@ -1098,6 +1098,9 @@ export function createSnapshotListener(ctx: SyncContext, initialVersion: number 
             return;
         }
         const delivery = ++latestDelivery;
+        // Stopped, destroyed, fenced, or superseded by a newer fold
+        const deliveryStopped = () =>
+            stopped || isDestroyed() || (ctx.getEpoch?.() ?? 0) !== snapEpoch || delivery !== latestDelivery;
 
         // A new version means a fold committed (ours or another client's).
         ctx.onCompactionProgress?.();
@@ -1117,12 +1120,16 @@ export function createSnapshotListener(ctx: SyncContext, initialVersion: number 
                 console.warn("Failed to apply snapshot delete-set fingerprint", e);
             }
         } else if (data.deleteSetStoragePath) {
-            // Oversized fingerprint offloaded to Cloud Storage
+            // Oversized fingerprint offloaded to Cloud Storage. Transient
+            // failures are retried: for a client that covers the snapshot
+            // it is the only source of the fold's deletions, and an
+            // unchanged main document is not delivered again.
             try {
-                const buffer = await getBytes(ref(storage, data.deleteSetStoragePath));
-                if (isDestroyed()) return;
+                const buffer = await downloadWithRetry(storage, data.deleteSetStoragePath, deliveryStopped);
+                if (buffer === null || deliveryStopped()) return;
                 applyFingerprint(new Uint8Array(buffer));
             } catch (e) {
+                if (deliveryStopped()) return;
                 console.warn("Failed to apply storage-backed delete-set fingerprint", e);
             }
         }
@@ -1155,17 +1162,15 @@ export function createSnapshotListener(ctx: SyncContext, initialVersion: number 
                 return;
             }
 
-            const snapshotStopped = () =>
-                stopped || isDestroyed() || (ctx.getEpoch?.() ?? 0) !== snapEpoch || delivery !== latestDelivery;
             try {
                 // Transient failures are retried: an unchanged main document
                 // is not delivered again (see downloadWithRetry)
-                const buffer = await downloadWithRetry(storage, data.snapshotStoragePath, snapshotStopped);
+                const buffer = await downloadWithRetry(storage, data.snapshotStoragePath, deliveryStopped);
                 // Stopped, destroyed or superseded while downloading
-                if (buffer === null || snapshotStopped()) return;
+                if (buffer === null || deliveryStopped()) return;
                 // Only what the local doc lacks (see diffSnapshotForLocal)
                 const content = await diffSnapshotForLocal(new Uint8Array(buffer), data, ydoc);
-                if (snapshotStopped()) return;
+                if (deliveryStopped()) return;
                 Y.applyUpdate(ydoc, content, FIREBASE_ORIGINS.SNAPSHOT);
                 if (typeof data.version === 'number') {
                     lastProcessedVersion = data.version;
@@ -1173,7 +1178,7 @@ export function createSnapshotListener(ctx: SyncContext, initialVersion: number 
             } catch (storageErr) {
                 // A newer fold deletes this blob once it commits; only a
                 // failure of the current delivery is a corrupted snapshot.
-                if (snapshotStopped()) return;
+                if (deliveryStopped()) return;
                 console.error(`Failed to apply snapshot ${snapshotKey} (quarantined)`, storageErr);
                 ctx.corruptedDocIds?.add(snapshotKey);
                 lastQuarantinedPath = snapshotKey;

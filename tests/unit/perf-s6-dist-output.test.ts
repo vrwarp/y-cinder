@@ -23,3 +23,12 @@ describe('published output', () => {
         expect(outputText).not.toContain('__awaiter');
     });
 });
+
+describe('published files', () => {
+    it('does not emit source maps that point at unpublished sources', () => {
+        const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf-8'));
+        expect(pkg.files).toEqual(['dist']);
+
+        expect(config.options.declarationMap ?? false).toBe(false);
+    });
+});

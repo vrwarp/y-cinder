@@ -506,16 +506,16 @@ export function refreshLocalClocks(
  * Re-bases a cached local state vector on the document's real one while
  * structs are parked in pendingStructs.
  *
- * Initial sync and the listeners update their cache incrementally after
- * each apply (see `refreshLocalClocks`) instead of re-encoding the state
- * vector every time. A cached clock only holds once Yjs has integrated the
- * item's structs. When a same-client dependency is missing (a later range
- * ordered before the earlier one), the structs wait in pendingStructs and
- * the real state vector does not move. An inflated cache would then judge
- * the document that fills the gap redundant and skip it, so the gap would
- * never close. While anything is pending, the cache is therefore re-based
- * on the real state vector as a backstop; with nothing pending, every
- * cached clock is integrated and the incremental update stands.
+ * Initial sync updates its cache incrementally after each apply (see
+ * `refreshLocalClocks`) instead of re-encoding the state vector every time.
+ * A cached clock only holds once Yjs has integrated the item's structs. When
+ * a same-client dependency is missing (a later range ordered before the
+ * earlier one), the structs wait in pendingStructs and the real state vector
+ * does not move. An inflated cache would then judge the document that fills
+ * the gap redundant and skip it, so the gap would never close. While anything
+ * is pending, the cache is therefore re-based on the real state vector as a
+ * backstop; with nothing pending, every cached clock is integrated and the
+ * incremental update stands.
  *
  * @param ydoc - Local Yjs document the cache tracks
  * @param localSVMap - Cached local state vector, corrected in place
@@ -543,10 +543,10 @@ export function rebaseIfPending(ydoc: Y.Doc, localSVMap: Map<number, number>): v
  * P1.3 FIX: Now handles history segments with stateVector field.
  * 
  * @param item - The pending update to check
- * @param localSVMap - Local document's state vector
+ * @param localSVMap - Local document's state vector, or a lookup of its clocks
  * @returns true if local document already has all data from this item
  */
-export function isItemRedundant(item: PendingUpdate, localSVMap: Map<number, number>): boolean {
+export function isItemRedundant(item: PendingUpdate, localSVMap: Pick<Map<number, number>, 'get'>): boolean {
     if (item.type === 'snapshot' && item.data.stateVector) {
         const map = ensureDecodedSV(item.data);
         for (const [client, clock] of map) {

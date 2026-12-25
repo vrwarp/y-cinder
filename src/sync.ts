@@ -1331,6 +1331,11 @@ export function createHistoryListener(ctx: SyncContext, startAfterDoc: QueryDocu
         );
     }
 
+    // Live clocks (see createUpdateListener): the other listeners and local
+    // edits advance the doc too, and a segment merged from updates received
+    // live is redundant.
+    const localClocks = { get: (client: number) => Y.getState(ydoc.store, client) };
+
     return onSnapshot(q, (snapshot) => {
         // Collect first, then apply in one transaction (see
         // createUpdateListener): several segments can land in a single
@@ -1366,11 +1371,6 @@ export function createHistoryListener(ctx: SyncContext, startAfterDoc: QueryDocu
 
         if (batch.length > 0) {
             const applyBatch = () => {
-                // Read per delivery, then updated incrementally: the other
-                // listeners and local edits advance the doc too, and a
-                // segment merged from updates received live is redundant.
-                const localSVMap = Y.decodeStateVector(Y.encodeStateVector(ydoc));
-
                 for (const { docId, data } of batch) {
                     try {
                         // Check redundancy using local state vector
@@ -1380,12 +1380,9 @@ export function createHistoryListener(ctx: SyncContext, startAfterDoc: QueryDocu
                             priority: 2
                         };
 
-                        if (!isItemRedundant(item, localSVMap)) {
+                        if (!isItemRedundant(item, localClocks)) {
                             // Apply it
                             Y.applyUpdate(ydoc, (data.segment as Bytes).toUint8Array(), FIREBASE_ORIGINS.HISTORY);
-                            // Incremental update of cached state vector (P3.0 Optimization)
-                            refreshLocalClocks(item, ydoc, localSVMap);
-                            rebaseIfPending(ydoc, localSVMap);
                         }
                     } catch (err) {
                         console.error(`Failed to apply history segment ${docId} (quarantined)`, err);

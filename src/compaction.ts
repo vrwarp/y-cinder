@@ -826,7 +826,30 @@ async function tryDeltaCompaction(params: {
     // skip this segment as covered (see buildDeltaSegmentDoc).
     const hasDeletions = updateHasDeletions(merged.dsUpdate);
 
+    // Outside the transaction body, which the SDK re-runs: the segment
+    // keeps its id across runs, and the payload is converted once.
+    const segmentRef = doc(collection(db, path, FIRESTORE_PATHS.HISTORY));
+    const segment = Bytes.fromUint8Array(merged.result);
+    const committed: CommittedCompaction = {
+        result: {
+            success: true,
+            type: 'history' as const,
+            updatesCompacted: updatesToProcess.length,
+            historySegmentsMerged: 0,
+        },
+        deletedRefs: [...updatesToProcess.map(u => u.ref), ...staleRefs],
+    };
+    let isRerun = false;
+
     return await runTransaction(db, async (transaction) => {
+        // A re-run follows a rejected commit, or one that landed but whose
+        // response was lost. Committing the latter again would write a
+        // second copy of the segment, or move the first one's startTime.
+        if (isRerun && (await transaction.get(segmentRef)).exists()) {
+            return committed;
+        }
+        isRerun = true;
+
         // Kill switch: bail if the lock was lost (another client may be
         // mid-fold and about to delete the same update documents).
         const lockRef = doc(db, path, FIRESTORE_PATHS.LOCK_COMPACTION);
@@ -835,10 +858,9 @@ async function tryDeltaCompaction(params: {
             throw new Error("Lock lost or expired during compaction phase - Aborting write.");
         }
 
-        const segmentRef = doc(collection(db, path, FIRESTORE_PATHS.HISTORY));
         transaction.set(segmentRef, {
             ...buildDeltaSegmentDoc({ stateVectorB64: segmentB64Sv, hasDeletions, uid, epoch }),
-            segment: Bytes.fromUint8Array(merged.result),
+            segment,
             startTime: serverTimestamp(),
         });
         // Deleted without re-reading: the segment holds every one of them,
@@ -849,15 +871,7 @@ async function tryDeltaCompaction(params: {
 
         console.log(`Delta-compacted ${updatesToProcess.length} updates into history segment (${merged.result.byteLength} bytes)`);
 
-        return {
-            result: {
-                success: true,
-                type: 'history' as const,
-                updatesCompacted: updatesToProcess.length,
-                historySegmentsMerged: 0,
-            },
-            deletedRefs: [...updatesToProcess.map(u => u.ref), ...staleRefs],
-        };
+        return committed;
     });
 }
 

@@ -156,8 +156,9 @@ export function mergeUpdatesWithMeta(updates: Uint8Array[], options?: MergeOptio
  *   plain merge decides what to do with the input.
  * - The rebuilt update is only preferred when it is not larger than their
  *   plain merge (re-encoding a document splits every run that was typed
- *   into). The parts add up to that size but for a few header bytes, so
- *   the merge itself only runs when the rebuilt update exceeds them.
+ *   into). The parts add up to that size but for a few header bytes, or
+ *   to more when they overlap, so the merge itself only runs when the
+ *   rebuilt update exceeds them.
  *
  * @param updates - Array of update blobs to merge
  * @param derive - Computes the return value from the rebuilt doc (destroyed

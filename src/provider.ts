@@ -816,9 +816,10 @@ export class FireProvider extends ObservableV2<any> {
     }
 
     // No compaction follows to reclaim the blobs earlier ones left (see
-    // _deferredUpdateBlobs): in the background, best effort
-    // (deleteUpdateBlobs never rejects).
-    void deleteUpdateBlobs(this.storage, this._deferredUpdateBlobs.splice(0));
+    // _deferredUpdateBlobs): best effort (deleteUpdateBlobs never rejects),
+    // but awaited below, as nothing would ever delete them once a process
+    // that ends after destroy() is gone.
+    const blobsReclaimed = deleteUpdateBlobs(this.storage, this._deferredUpdateBlobs.splice(0));
 
     // Bound the waits below. A Firestore write resolves only when the
     // server acknowledges it, which never happens while offline (the SDK
@@ -867,6 +868,7 @@ export class FireProvider extends ObservableV2<any> {
       }
 
       await subdocsDestroyed;
+      await Promise.race([blobsReclaimed, deadline]);
     } finally {
       clearTimeout(deadlineTimerId);
     }

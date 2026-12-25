@@ -154,6 +154,10 @@ export const formatDataForDisplay = (data: any, structLimit = Infinity): string 
                 const required = new Set<string>();
                 const addReq = (id: any) => {
                     if (id && typeof id === 'object' && id.client !== undefined && id.clock !== undefined) {
+                         // Almost every reference stays inside the update; build
+                         // no key for those (hundreds of thousands in a snapshot).
+                         const p = provided.get(id.client);
+                         if (p && id.clock >= p.min && id.clock <= p.max) return;
                          required.add(`${id.client}:${id.clock}`);
                     }
                 };
@@ -173,11 +177,7 @@ export const formatDataForDisplay = (data: any, structLimit = Infinity): string 
                     const [cStr, timeStr] = req.split(':');
                     const c = Number(cStr);
                     const t = Number(timeStr);
-                    const p = provided.get(c);
-                    // If it's not provided by this update at all, or the required clock is outside the provided range
-                    if (!p || t < p.min || t > p.max) {
-                         externalReqs.push({ client: c, clock: t });
-                    }
+                    externalReqs.push({ client: c, clock: t });
                 }
 
                 const res: any = {

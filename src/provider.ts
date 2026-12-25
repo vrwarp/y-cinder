@@ -1430,7 +1430,8 @@ export class FireProvider extends ObservableV2<any> {
    *                  When omitted, the debounce window applies.
    */
   private _scheduleSave(delayMs?: number): void {
-    if (this._isDestroyed) return;
+    // Behind the epoch fence saveToFirestore() does nothing either
+    if (this._isDestroyed || this._epochFenced) return;
 
     const delay = computeSaveDelay({
       explicitDelayMs: delayMs,
@@ -1592,12 +1593,15 @@ export class FireProvider extends ObservableV2<any> {
       // client's clock range: every later batch starts past it, so no
       // peer could ever integrate them (they would sit in pendingStructs
       // even though 'saved' fired for them).
+      // Not once epoch-fenced: no save follows, and the doc holds it.
       const hasNewerUpdates = this._pendingUpdates.length > 0;
-      this._pendingUpdates.unshift(update);
-      // Restart the aggregation clock: retries pace themselves via
-      // explicit backoff, the cap only guards the debounce path
-      if (this._pendingSince === null) {
-        this._pendingSince = Date.now();
+      if (!this._epochFenced) {
+        this._pendingUpdates.unshift(update);
+        // Restart the aggregation clock: retries pace themselves via
+        // explicit backoff, the cap only guards the debounce path
+        if (this._pendingSince === null) {
+          this._pendingSince = Date.now();
+        }
       }
 
       // Detect Firestore size-limit error (server-side rejection of an

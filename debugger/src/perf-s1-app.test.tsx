@@ -52,6 +52,7 @@ vi.mock('./utils/yjs-utils', async (importOriginal) => {
 });
 
 import App from './App';
+import { getBytes } from 'firebase/storage';
 import { extractYDocState } from './utils/yjs-utils';
 
 const update = (key: string) => {
@@ -89,5 +90,27 @@ describe('debugger App data loading', () => {
         await load();
         await screen.findByText('ID: u1');
         expect(extractYDocState).toHaveBeenCalledTimes(1);
+    });
+
+    it('downloads offloaded updates with bounded concurrency, without holding back other reads', async () => {
+        h.collections['test/doc1/updates'] = Array.from({ length: 20 }, (_, i) =>
+            ({ id: `u${i}`, data: { updateStoragePath: `p${i}` } }));
+        const release: Array<() => void> = [];
+        (getBytes as any).mockImplementation(() => new Promise(resolve => {
+            release.push(() => resolve(update('x').slice().buffer));
+        }));
+        render(<App />);
+        fireEvent.click(screen.getByRole('button', { name: 'Load Document' }));
+
+        // Downloads are still pending, yet history and main have been read
+        await waitFor(() => expect(h.reads).toHaveLength(3));
+        expect(release).toHaveLength(8);
+        for (let done = 0; done < 20; done++) {
+            await waitFor(() => expect(release.length).toBeGreaterThan(done));
+            release[done]();
+        }
+        await screen.findByText('ID: u19');
+        expect(getBytes).toHaveBeenCalledTimes(20);
+        expect(screen.queryByText(/Corrupted Documents/)).toBeNull();
     });
 });

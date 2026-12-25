@@ -11,6 +11,8 @@ import { DataCardItem } from './components/DataCardItem';
 import { computeCompactedState } from './utils/compaction-utils';
 import { PendingStructsBanner } from './components/PendingStructsBanner';
 
+const DOWNLOAD_CONCURRENCY = 8;
+
 function App() {
   const [docPath, setDocPath] = useState(import.meta.env.VITE_DEFAULT_DOC_PATH || 'test/doc1');
   const [projectId, setProjectId] = useState(import.meta.env.VITE_DEFAULT_PROJECT_ID || 'demo-y-cinder');
@@ -152,28 +154,23 @@ function App() {
       const updatesSnap = await getDocs(updatesRef);
       const updatesList = updatesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
 
-      if (storage) {
-        await Promise.all(updatesList.map(async (u) => {
-          if (u.updateStoragePath && !u.update) {
-            try {
-              const sRef = storageRef(storage, u.updateStoragePath);
-              const buffer = await getBytes(sRef);
-              u.update = new Uint8Array(buffer);
-            } catch (e) {
-              console.error(`Failed to load update ${u.id} from storage`, e);
-              newCorrupted.set(u.id, "Failed to load update from storage: " + e.message);
-            }
+      // Offloaded payloads download alongside the remaining reads, a few at a
+      // time: a backlog can hold thousands of them
+      const offloaded = storage ? updatesList.filter(u => u.updateStoragePath && !u.update) : [];
+      const downloadNext = async () => {
+        for (let u = offloaded.pop(); u; u = offloaded.pop()) {
+          try {
+            const sRef = storageRef(storage, u.updateStoragePath);
+            const buffer = await getBytes(sRef);
+            u.update = new Uint8Array(buffer);
+          } catch (e) {
+            console.error(`Failed to load update ${u.id} from storage`, e);
+            newCorrupted.set(u.id, "Failed to load update from storage: " + e.message);
           }
-        }));
-      }
-
-      // Validate each update
-      updatesList.forEach(u => {
-        if (!newCorrupted.has(u.id)) {
-          const err = validateBlob(u.update);
-          if (err) newCorrupted.set(u.id, err);
         }
-      });
+      };
+      const downloads = Promise.all(Array.from({ length: DOWNLOAD_CONCURRENCY }, downloadNext));
+
       const historyRef = collection(db, `${docPath}/history`);
       const historySnap = await getDocs(historyRef);
       const historyList = historySnap.docs.map(d => ({ id: d.id, ...d.data() }));
@@ -207,6 +204,14 @@ function App() {
         }
       }
 
+      await downloads;
+      // Validate each update
+      updatesList.forEach(u => {
+        if (!newCorrupted.has(u.id)) {
+          const err = validateBlob(u.update);
+          if (err) newCorrupted.set(u.id, err);
+        }
+      });
       // Publish everything at once: state set between reads renders (and
       // merges) a mix of this document and the previously loaded one
       setBaseDoc(data);

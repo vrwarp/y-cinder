@@ -490,8 +490,7 @@ async function readVerifiedServerState(
 
     // The squasher must hold everything the server holds — otherwise
     // the squashed doc would silently drop other clients' data.
-    const encodedSV = Y.encodeStateVector(ydoc);
-    const localSV = Y.decodeStateVector(encodedSV);
+    const localSV = Y.decodeStateVector(Y.encodeStateVector(ydoc));
 
     if (!stateVectorCovers(localSV, mainData?.stateVector)) {
         return skip('local-behind');
@@ -513,10 +512,10 @@ async function readVerifiedServerState(
     // document, a stored one without waiting for the slowest download.
     const coversDeletionsOf = async (inline: unknown, storagePath: unknown): Promise<boolean> => {
         if (inline) {
-            return localCoversDeletions(ydoc, (inline as Bytes).toUint8Array(), encodedSV);
+            return localCoversDeletions(ydoc, (inline as Bytes).toUint8Array());
         }
         if (typeof storagePath === 'string') {
-            return localCoversDeletions(ydoc, new Uint8Array(await getBytes(ref(storage, storagePath))), encodedSV);
+            return localCoversDeletions(ydoc, new Uint8Array(await getBytes(ref(storage, storagePath))));
         }
         return true;
     };

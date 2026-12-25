@@ -5,11 +5,15 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-const decoded = vi.hoisted(() => ({ structs: 0, calls: 0 }));
+const decoded = vi.hoisted(() => ({ structs: 0, calls: 0, diffs: 0 }));
 vi.mock('yjs', async (original: () => Promise<any>) => {
     const actual = await original();
     return {
         ...actual,
+        diffUpdate: (update: Uint8Array, sv: Uint8Array) => {
+            decoded.diffs++;
+            return actual.diffUpdate(update, sv);
+        },
         decodeUpdate: (update: Uint8Array) => {
             const result = actual.decodeUpdate(update);
             decoded.calls++;
@@ -48,7 +52,7 @@ describe('squash deletion coverage', () => {
             copies++;
             return toUint8Array.call(this);
         };
-        decoded.structs = decoded.calls = 0;
+        decoded.structs = decoded.calls = decoded.diffs = 0;
     });
     afterEach(() => { Bytes.prototype.toUint8Array = toUint8Array; });
 
@@ -57,7 +61,7 @@ describe('squash deletion coverage', () => {
         const blob = churn(doc, 500);
 
         expect(localCoversDeletions(doc, blob)).toBe(true);
-        expect(decoded).toEqual({ calls: 1, structs: 0 });
+        expect(decoded).toEqual({ calls: 0, structs: 0, diffs: 0 });
     });
 
     it('still sees a deletion the local document lacks', () => {
@@ -92,6 +96,6 @@ describe('squash deletion coverage', () => {
 
         // The fingerprint and the first segment
         expect(copies).toBe(2);
-        expect(decoded).toEqual({ calls: 2, structs: 0 });
+        expect(decoded).toEqual({ calls: 0, structs: 0, diffs: 0 });
     });
 });

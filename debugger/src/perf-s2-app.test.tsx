@@ -70,4 +70,15 @@ describe('debugger App', () => {
         fireEvent.change(filterBox(), { target: { value: 'z' } });
         expect(spy.mock.calls.filter(([v]) => v && typeof v === 'object' && 'a' in v)).toHaveLength(0);
     });
+
+    it('does not re-render data cards whose data is unchanged', async () => {
+        await load([
+            { id: 'u1', data: { update: makeUpdate(1, 'a', 'x') } },
+            { id: 'u2', data: { update: makeUpdate(2, 'a', 'y') } },
+        ]);
+        fixtures.cardRenders = 0;
+        fireEvent.click(screen.getAllByRole('checkbox', { name: /ID: u1/ })[0]);
+        fireEvent.change(screen.getByRole('combobox'), { target: { value: 'asc' } });
+        expect(fixtures.cardRenders).toBe(0);
+    });
 });

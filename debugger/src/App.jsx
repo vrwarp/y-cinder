@@ -505,7 +505,7 @@ function App() {
                         ⚠ {corruptedIds.get('__base__')}
                       </div>
                     )}
-                    <DataCardItem data={baseDoc} renderData={formatDataForDisplay} theme={theme} preStyle={preStyle} />
+                    <DataCard data={baseDoc} renderData={formatDataForDisplay} theme={theme} preStyle={preStyle} />
                   </>
                 ) : (
                   <div style={{ padding: '20px', textAlign: 'center', color: theme.textMuted, fontSize: '14px', background: '#f9fafb', borderRadius: '4px' }}>Not loaded or not found</div>
@@ -539,7 +539,7 @@ function App() {
                         {corruptedIds.get(h.id)}
                       </div>
                     )}
-                    <DataCardItem data={h} renderData={formatDataForDisplay} theme={theme} preStyle={preStyle} />
+                    <DataCard data={h} renderData={formatDataForDisplay} theme={theme} preStyle={preStyle} />
                   </div>
                 )) : (
                   <div style={{ padding: '20px', textAlign: 'center', color: theme.textMuted, fontSize: '14px', background: '#f9fafb', borderRadius: '4px' }}>No history segments</div>
@@ -617,7 +617,7 @@ function App() {
                         </div>
                       )}
                       <div style={{ opacity: selectedUpdateIds.has(u.id) && !corruptedIds.has(u.id) ? 1 : 0.6 }}>
-                        <DataCardItem data={u} renderData={formatDataForDisplay} theme={theme} preStyle={preStyle} />
+                        <DataCard data={u} renderData={formatDataForDisplay} theme={theme} preStyle={preStyle} />
                       </div>
                     </div>
                   )) : (
@@ -682,5 +682,9 @@ function App() {
     </div>
   );
 }
+
+// A card decodes its Yjs blob on every render. `theme`, `preStyle` and
+// `renderData` never change in value, so only new `data` needs a re-render.
+const DataCard = React.memo(DataCardItem, (prev, next) => prev.data === next.data);
 
 export default App;

@@ -107,10 +107,10 @@ describe('fold delivery to a client that holds the fold', () => {
         expect(probe.applied).toBe(0);
     });
 
-    it('encodes the local state vector once', async () => {
+    it('does not encode the local state vector', async () => {
         updates.forEach(u => Y.applyUpdate(reader, u));
         await deliverFold(updates);
-        expect(probe.stateVectors).toBe(1);
+        expect(probe.stateVectors).toBe(0);
     });
 
     it('still applies a fold that deletes something the client holds', async () => {

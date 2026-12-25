@@ -1,12 +1,10 @@
 /**
  * A destroyed provider the application still references (a React ref, a
- * closure) must not hold on to the data only a running provider needs:
- *
- * - the last history segment document initial sync read, kept as the
- *   cursor the history listener resumes from after a compaction. It
- *   carries the whole segment, up to 1 MB;
- * - after an epoch change, the updates buffered since. The fence keeps
- *   them from ever being saved ('epoch-changed' surfaces the local state).
+ * closure) must not hold on to the updates buffered since an epoch change:
+ * the fence keeps them from ever being saved ('epoch-changed' surfaces the
+ * local state). The last history segment document initial sync read, up to
+ * 1 MB, is not kept even while the provider runs: the history listener
+ * resumes from its position alone.
  *
  * The fakes are plain functions: vi.fn() would retain what passes through.
  */
@@ -85,14 +83,14 @@ describe('a destroyed provider that is still referenced', () => {
         expect(provider.synced).toBe(true);
     };
 
-    it('drops the last history segment', async () => {
-        const segment = new WeakRef((fake.lastHistoryDoc = { segment: new Uint8Array(1_000_000) }));
+    it('does not keep the last history segment', async () => {
+        const segment = new WeakRef((fake.lastHistoryDoc = {
+            id: 'segment', get: () => null, segment: new Uint8Array(1_000_000),
+        }));
         await open();
-        // Needed while running: the history listener resumes after it
-        expect(await collected(segment)).toBe(false);
+        expect(await collected(segment)).toBe(true);
 
         await provider.destroy();
-        expect(await collected(segment)).toBe(true);
         expect(provider.doc).toBeDefined();
     });
 

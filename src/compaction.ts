@@ -1146,7 +1146,9 @@ export async function reclaimUpdateBlobs(
             const due = deferred.filter(blob => paths.has(blob.path));
             if (due.length === 0) return;
             deferred.splice(0, deferred.length, ...deferred.filter(blob => !paths.has(blob.path)));
-            const reclaim = deleteUpdateBlobs(ctx.storage, due).finally(() => {
+            const reclaim: Promise<void> = deleteUpdateBlobs(ctx.storage, due).then((unreached) => {
+                // Storage was unreachable: the next cycle tries these again
+                if (!ctx.isDestroyed()) deferred.push(...unreached);
                 if (overdueReclaims.get(deferred) === reclaim) overdueReclaims.delete(deferred);
             });
             overdueReclaims.set(deferred, reclaim);

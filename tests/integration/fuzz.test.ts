@@ -10,7 +10,7 @@
  * @file fuzz.test.ts
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { FireProvider } from '../../src/provider';
 import * as Y from 'yjs';
 import { setupEmulator, clearFirestore } from '../utils/emulator';
@@ -21,14 +21,24 @@ describe('FireProvider Fuzz Testing (Emulator)', () => {
     let app: any;
     let db: any;
 
+    const live: FireProvider[] = [];
+
     const createProvider = (doc: Y.Doc, path: string, config: any = {}) => {
-        return new FireProvider({
+        const provider = new FireProvider({
             firebaseApp: app,
             ydoc: doc,
             path,
             ...config
         });
+        live.push(provider);
+        return provider;
     }
+
+    // Also covers failed tests: a live provider would keep listening and
+    // writing into later ones. destroy() is safe to repeat.
+    afterEach(async () => {
+        await Promise.all(live.splice(0).map(p => p.destroy()));
+    });
 
     beforeEach(async () => {
         const setup = await setupEmulator();

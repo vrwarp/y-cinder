@@ -16,7 +16,7 @@
  * @file compaction_gc_squash_snapshot.test.ts
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as Y from 'yjs';
 import { collection, getDocs, getDoc, doc } from 'firebase/firestore';
 import { FirebaseStorage, listAll, ref } from 'firebase/storage';
@@ -31,6 +31,7 @@ describe('Compaction GC after squash', () => {
     let storage: FirebaseStorage;
     let path: string;
     let counter = 0;
+    const live: FireProvider[] = [];
 
     beforeEach(async () => {
         const setup = await setupEmulator();
@@ -38,6 +39,12 @@ describe('Compaction GC after squash', () => {
         db = setup.db;
         storage = setup.storage;
         path = `tests/compaction-gc-squash-${getStableDate()}-${Date.now()}-${counter++}`;
+    });
+
+    // Also covers failed tests: a live provider would keep listening and
+    // writing into later ones. destroy() is safe to repeat.
+    afterEach(async () => {
+        await Promise.all(live.splice(0).map(p => p.destroy()));
     });
 
     /** Full paths of the Storage objects directly under the document's prefix. */
@@ -63,6 +70,7 @@ describe('Compaction GC after squash', () => {
         // --- Client A writes, then squashes into epoch 1 ---
         const ydocA = new Y.Doc();
         const providerA = new FireProvider({ firebaseApp: app, ydoc: ydocA, path, ...config });
+        live.push(providerA);
         await waitForConditionTruthy(() => providerA.synced, { timeout: 30000, message: 'A synced' });
 
         ydocA.getMap('data').set('before', 'squash');
@@ -87,6 +95,7 @@ describe('Compaction GC after squash', () => {
         // --- Client B bootstraps the new epoch, writes, and folds ---
         const ydocB = new Y.Doc();
         const providerB = new FireProvider({ firebaseApp: app, ydoc: ydocB, path, ...config });
+        live.push(providerB);
         await waitForConditionTruthy(() => providerB.synced, { timeout: 30000, message: 'B synced' });
         expect(ydocB.getMap('data').get('before')).toBe('squash');
 
@@ -125,6 +134,7 @@ describe('Compaction GC after squash', () => {
         // GC removed only the stale blob: a fresh client still loads everything.
         const ydocC = new Y.Doc();
         const providerC = new FireProvider({ firebaseApp: app, ydoc: ydocC, path, ...config });
+        live.push(providerC);
         await waitForConditionTruthy(() => providerC.synced, { timeout: 30000, message: 'C synced' });
         expect(ydocC.getMap('data').toJSON()).toEqual({ before: 'squash', after: 'fold' });
 

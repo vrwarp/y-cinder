@@ -47,6 +47,8 @@ let mergeWorker: Worker | null = null;
 // loaded its script, or is gone
 let workerUrl: string | null = null;
 let workerInitialized = false;
+// Whether the current worker has loaded its script and started
+let workerReady = false;
 let workerSupported = true; // Assume supported until proven otherwise
 // Shuts the worker down after WORKER_IDLE_MS without a request
 let idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -55,6 +57,8 @@ let idleTimer: ReturnType<typeof setTimeout> | null = null;
 const pendingRequests = new Map<string, {
     resolve: (response: WorkerResponse) => void;
     reject: (error: Error) => void;
+    /** Answers the request with its main-thread fallback */
+    runLocally: () => void;
     /** Fallback timer — cleared as soon as the worker responds */
     timer: ReturnType<typeof setTimeout>;
 }>();
@@ -118,6 +122,7 @@ function stopWorker(): void {
     }
     revokeWorkerUrl();
     workerInitialized = false;
+    workerReady = false;
 }
 
 /** Restarts the idle countdown; it only runs while no request is pending. */
@@ -165,6 +170,7 @@ function initWorker(): boolean {
             if (type === 'ready') {
                 // The script is loaded: release the blob holding a second
                 // copy of it instead of keeping it for the worker's life
+                workerReady = true;
                 revokeWorkerUrl();
                 console.debug('Merge worker ready');
                 return;
@@ -194,17 +200,27 @@ function initWorker(): boolean {
         // Handle worker errors
         mergeWorker.onerror = (event) => {
             console.error('Worker error:', event);
-            // Reject all pending requests
-            pendingRequests.forEach((pending) => {
-                clearTimeout(pending.timer);
-                pending.reject(new Error('Worker crashed'));
-            });
+            const requests = [...pendingRequests.values()];
             pendingRequests.clear();
+            const crashed = workerReady;
 
             // Disable worker and fall back to main thread
             stopWorker();
             workerInitialized = true;
             workerSupported = false;
+
+            requests.forEach((pending) => {
+                clearTimeout(pending.timer);
+                if (crashed) {
+                    // One of these may be what killed it: don't repeat it here
+                    pending.reject(new Error('Worker crashed'));
+                } else {
+                    // The script never ran (a CSP without blob: in worker-src
+                    // reports that here, not from the constructor), so the
+                    // requests are treated like any without a worker
+                    pending.runLocally();
+                }
+            });
         };
 
         scheduleIdleStop();
@@ -358,7 +374,7 @@ export async function gzipBlobAsync(blob: Uint8Array): Promise<Uint8Array> {
  *
  * @param message - Request fields (id is added here)
  * @param fallback - Main-thread computation used if the worker does not
- *                   respond in time
+ *                   respond in time or never started
  * @param timeoutMs - How long to wait for the worker (default 30 s)
  */
 function postToWorker(
@@ -368,6 +384,13 @@ function postToWorker(
 ): Promise<WorkerResponse> {
     return new Promise((resolve, reject) => {
         const id = generateRequestId();
+        const runLocally = () => {
+            try {
+                resolve(fallback());
+            } catch (err) {
+                reject(err instanceof Error ? err : new Error(String(err)));
+            }
+        };
 
         // Fallback timeout to prevent hanging; cleared when the worker responds
         const timer = setTimeout(() => {
@@ -380,17 +403,13 @@ function postToWorker(
                     stopWorker();
                 }
                 console.warn('Worker merge timed out, falling back to main thread');
-                try {
-                    resolve(fallback());
-                } catch (err) {
-                    reject(err instanceof Error ? err : new Error(String(err)));
-                }
+                runLocally();
             }
         }, timeoutMs);
         // Don't keep Node.js processes alive just for this fallback timer
         (timer as any).unref?.();
 
-        pendingRequests.set(id, { resolve, reject, timer });
+        pendingRequests.set(id, { resolve, reject, runLocally, timer });
         scheduleIdleStop();
 
         try {

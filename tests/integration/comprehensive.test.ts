@@ -9,7 +9,7 @@
  * @file comprehensive.test.ts
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { FireProvider } from '../../src/provider';
 import * as Y from 'yjs';
 import { setupEmulator, clearFirestore } from '../utils/emulator';
@@ -21,14 +21,25 @@ describe('FireProvider Comprehensive Integration (Emulator)', () => {
     let app: any;
     let db: any;
 
+    const live: FireProvider[] = [];
+
     const createProvider = (doc: Y.Doc, path: string, config: any = {}) => {
-        return new FireProvider({
+        const provider = new FireProvider({
             firebaseApp: app,
             ydoc: doc,
             path,
             ...config
         });
+        live.push(provider);
+        return provider;
     }
+
+    // Also covers failed tests: a live provider would keep listening and
+    // writing into later ones. destroy() is safe to repeat.
+    afterEach(async () => {
+        vi.restoreAllMocks();
+        await Promise.all(live.splice(0).map(p => p.destroy()));
+    });
 
     beforeEach(async () => {
         const setup = await setupEmulator();
@@ -117,8 +128,10 @@ describe('FireProvider Comprehensive Integration (Emulator)', () => {
         // We use a provider with VERY low threshold
         const provider = createProvider(new Y.Doc(), path, { maxUpdatesThreshold: 1 }); // Trigger immediately on sync/update
 
-        // Wait for sync and compaction - use longer timeout for large payload
-        await new Promise(r => setTimeout(r, 4000));
+        await waitForConditionTruthy(() => provider.synced,
+            { timeout: 20000, message: 'Large snapshot should load' });
+        // One update never exceeds the threshold, so run the compaction here.
+        await provider.compact();
 
         // Note: This test primarily validates that the compaction logic doesn't crash
         // on large payloads. The specific artifacts are secondary.
@@ -141,24 +154,14 @@ describe('FireProvider Comprehensive Integration (Emulator)', () => {
         // Since `child` is linked to Yjs structure, FireProvider should pick it up.
 
         // However, `child` needs to be valid.
-        // Wait for Child Provider to spin up
-        await new Promise(r => setTimeout(r, 500));
-
         const grandChild = new Y.Doc();
         child.getMap('subdocs').set('grandchild-1', grandChild);
 
-        await new Promise(r => setTimeout(r, 100)); // Wait for attachment
         grandChild.getText('deep').insert(0, 'Deep Secret');
-
-        // Wait for sync
-        await new Promise(r => setTimeout(r, 5000));
 
         // Client 2
         const doc2 = new Y.Doc();
         const provider2 = createProvider(doc2, path);
-
-        // Wait for initial load
-        await new Promise(r => setTimeout(r, 3000));
 
         let child2: Y.Doc | undefined;
         await waitForConditionTruthy(() => {
@@ -198,7 +201,8 @@ describe('FireProvider Comprehensive Integration (Emulator)', () => {
         const provider = createProvider(doc1, path);
 
         // Mock console.error to avoid polluting output
-        const errorSpy = console.error = (): void => { }; // vi.spyOn(console, 'error').mockImplementation(() => {});
+        vi.spyOn(console, 'error').mockImplementation(() => { });
+        const saved = new Promise<void>(resolve => provider.once('saved', () => resolve()));
 
         // Attempt insert > 1MB
         // Firestore limit is 1 MiB (1,048,576 bytes).
@@ -211,7 +215,7 @@ describe('FireProvider Comprehensive Integration (Emulator)', () => {
         // This should fail (catch block in saveToFirestore).
         // Provider should NOT crash.
 
-        await new Promise(r => setTimeout(r, 2000)); // Wait for debounce and save attempt
+        await saved; // the oversized update is offloaded to Storage
 
         // If we are still running, passed.
         expect(true).toBe(true);

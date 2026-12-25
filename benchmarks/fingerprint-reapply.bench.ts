@@ -67,6 +67,9 @@
  * noise (~0.2-0.8 s); in isolation the check right after the snapshot
  * costs 8.1 ms where the apply cost 11.1 ms at 14,400 events.
  *
+ * The tables above are historical. On the current code the run reports no
+ * fingerprint apply (0 calls, 0 ranges) in a warm boot or a fold delivery.
+ *
  * Run with:
  *   npx vitest run --config benchmarks/vitest.config.ts benchmarks/fingerprint-reapply.bench.ts
  */
@@ -408,9 +411,8 @@ describe('delete-set fingerprint re-applied on every start / fold delivery', () 
             ].join(' | '));
         }
         const first = rows[0], last = rows[rows.length - 1];
-        console.log(`\nfp apply in boot: ${fmtMs(first.bootFpApplyMs)} -> ${fmtMs(last.bootFpApplyMs)} ` +
-            `(${first.bootFpApplyMs > 0 ? (last.bootFpApplyMs / first.bootFpApplyMs).toFixed(1) : '-'}x for ${(last.events / first.events).toFixed(1)}x events), ` +
-            `${(100 * last.bootFpApplyMs / last.bootMs).toFixed(0)}% of the warm boot at ${last.events} events`);
+        console.log(`\nfp applies per warm boot: ${first.bootFpApplies} -> ${last.bootFpApplies} ` +
+            `for ${(last.events / first.events).toFixed(1)}x events (expected 0: the local doc holds every deletion)`);
         console.log(`warm boot: ${fmtMs(first.bootMs)} -> ${fmtMs(last.bootMs)}; ` +
             `listener delivery/fold: ${fmtMs(first.listenerDeliveryMs)} -> ${fmtMs(last.listenerDeliveryMs)}`);
 

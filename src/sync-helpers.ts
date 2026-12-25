@@ -249,6 +249,14 @@ export const SNAPSHOT_DIFF_MIN_OVERLAP = 0.5;
 export const SNAPSHOT_DIFF_MIN_OVERLAP_MAIN_THREAD = 0.75;
 
 /**
+ * Below this size a snapshot is diffed on the main thread even when the
+ * merge worker is available: that takes a millisecond or two, far less
+ * than starting the worker, which a session on a small document often
+ * never needs otherwise.
+ */
+export const SNAPSHOT_DIFF_WORKER_MIN_BYTES = 64 * 1024;
+
+/**
  * Strips from a downloaded snapshot what the local document already holds.
  *
  * A local doc that is behind the snapshot (another device ran a fold since
@@ -283,6 +291,7 @@ export async function diffSnapshotForLocal(content: Uint8Array, data: any, ydoc:
         // At 1 the local doc covers the snapshot: it is skipped as redundant
         if (overlap < SNAPSHOT_DIFF_MIN_OVERLAP || overlap === 1) return content;
         if (overlap < SNAPSHOT_DIFF_MIN_OVERLAP_MAIN_THREAD && !isWorkerMergeAvailable()) return content;
+        if (content.byteLength < SNAPSHOT_DIFF_WORKER_MIN_BYTES) return Y.diffUpdate(content, localSV);
         return await diffUpdateAsync(content, localSV);
     } catch (e) {
         console.warn("Failed to diff snapshot against the local document; applying it whole", e);

@@ -352,7 +352,7 @@ function App() {
   // These scale with the document, so compute them only when the states change.
   const isMatch = React.useMemo(() => (
     combinedDocData && compactedDocData
-      ? JSON.stringify(combinedDocData) === JSON.stringify(compactedDocData)
+      ? stableStringify(combinedDocData) === stableStringify(compactedDocData)
       : null
   ), [combinedDocData, compactedDocData]);
   const combinedJson = React.useMemo(
@@ -686,5 +686,13 @@ function App() {
 // A card decodes its Yjs blob on every render. `theme`, `preStyle` and
 // `renderData` never change in value, so only new `data` needs a re-render.
 const DataCard = React.memo(DataCardItem, (prev, next) => prev.data === next.data);
+
+// Yjs key order depends on the order structs were integrated, which differs
+// between sequential and merged application of the same updates.
+const stableStringify = (data) => JSON.stringify(data, (key, value) => (
+  value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)))
+    : value
+));
 
 export default App;

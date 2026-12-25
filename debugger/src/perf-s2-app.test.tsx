@@ -81,4 +81,13 @@ describe('debugger App', () => {
         fireEvent.change(screen.getByRole('combobox'), { target: { value: 'asc' } });
         expect(fixtures.cardRenders).toBe(0);
     });
+
+    it('reports a match when only the key order differs', async () => {
+        await load([
+            { id: 'u1', data: { update: makeUpdate(1, 'a', 'x') } },
+            { id: 'u2', data: { update: makeUpdate(2, 'b', 'y') } },
+        ]);
+        fireEvent.click(screen.getByRole('button', { name: 'Test Compaction' }));
+        await waitFor(() => expect(screen.getByText(/Matches Combined|Mismatch/).textContent).toBe('Matches Combined'));
+    });
 });

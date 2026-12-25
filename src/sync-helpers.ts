@@ -122,10 +122,11 @@ export function ensureDecodedSV(data: any): Map<number, number> {
 export function localCoversSnapshot(data: any, ydoc: Y.Doc): boolean {
     if (!data.stateVector) return false;
     try {
-        const remoteSV = ensureDecodedSV(data);
-        const localSV = Y.decodeStateVector(Y.encodeStateVector(ydoc));
-        for (const [client, clock] of remoteSV) {
-            if ((localSV.get(client) || 0) < clock) {
+        // Clocks come straight from the store: encoding the local state
+        // vector first costs a sort and a round trip over every client the
+        // doc ever had, even when the first clock already settles it.
+        for (const [client, clock] of ensureDecodedSV(data)) {
+            if (Y.getState(ydoc.store, client) < clock) {
                 return false;
             }
         }
@@ -165,9 +166,8 @@ export function foldTailMayCatchUp(data: any, ydoc: Y.Doc): boolean {
     }
     try {
         const baseClocks = Y.decodeStateVector(fromBase64(data.foldTailBaseClocks));
-        const localSV = Y.decodeStateVector(Y.encodeStateVector(ydoc));
         for (const [client, clock] of ensureDecodedSV(data)) {
-            const localClock = localSV.get(client) || 0;
+            const localClock = Y.getState(ydoc.store, client);
             if (localClock >= clock) continue;
             const baseClock = baseClocks.get(client);
             if (baseClock === undefined || localClock < baseClock) {

@@ -313,6 +313,13 @@ export async function squashDocument(ctx: SquashContext): Promise<SquashResult> 
         ydoc.on('update', onLiveUpdate);
         const { stateVectorB64, dsUpdate } = await uploadSquashedDoc(storage, storagePath, ydoc, newEpoch);
 
+        // Already certain not to commit (checked again below, for a change
+        // during the transaction): save its reads and round trips
+        if (changedSinceClone) {
+            abandonedSnapshot = storagePath;
+            return { success: false, skippedReason: 'local-changed' };
+        }
+
         const result = await runTransaction(db, async (transaction) => {
             const lockRef = doc(db, path, FIRESTORE_PATHS.LOCK_COMPACTION);
             const [lockSnap, mainCheck] = await Promise.all([transaction.get(lockRef), transaction.get(mainRef)]);

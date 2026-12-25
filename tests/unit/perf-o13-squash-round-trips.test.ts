@@ -67,4 +67,27 @@ describe('squashDocument round trips', () => {
         const afterUpload = server.log.slice(upload() + 1);
         expect(afterUpload.slice(0, 2).sort()).toEqual(['+tx get main', '+tx get metadata/lock_compaction']);
     });
+
+    it('starts no commit transaction once the live doc changed during the upload', async () => {
+        server.during = (call) => {
+            if (call.startsWith('upload ')) live.getMap('m').set('key', 'edited');
+        };
+
+        expect(await squashDocument(squashContext(live))).toEqual({ success: false, skippedReason: 'local-changed' });
+
+        expect(server.log).not.toContain('+tx get main');
+        expect([...server.blobs.keys()]).toEqual(['snap-old']);
+        expect([...server.docs.keys()]).toEqual([MAIN]); // lock released
+    });
+
+    it('commits nothing when the live doc changes during the commit transaction', async () => {
+        server.during = (call) => {
+            if (call === 'tx get main') live.getMap('m').set('key', 'edited');
+        };
+
+        expect(await squashDocument(squashContext(live))).toEqual({ success: false, skippedReason: 'local-changed' });
+
+        expect(server.docs.get(MAIN)!.version).toBe(3);
+        expect([...server.blobs.keys()]).toEqual(['snap-old']);
+    });
 });

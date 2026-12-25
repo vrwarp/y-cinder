@@ -1396,11 +1396,19 @@ export class FireProvider extends ObservableV2<any> {
     }
 
     // Start the save operation - browser gives us a small window.
-    // If a save is already in flight, chain a follow-up flush for the
-    // updates that arrived during it.
-    const flush = this._inflightSave
-      ? this._inflightSave.then(() => this.saveToFirestore())
-      : this.saveToFirestore();
+    // If a save is already in flight, write the updates that arrived during
+    // it alongside: its acknowledgement can take longer than the page
+    // lives, and the SDK sends writes in order. A save still uploading has
+    // not issued its write, so the updates must follow it: ahead of it they
+    // would leave a clock gap should the upload never finish.
+    const inflight = this._inflightSave;
+    const flush = !inflight
+      ? this.saveToFirestore()
+      : this._ackWaiters.size > 0
+        // Tracked together: if the user stays, later saves and destroy()
+        // wait for both
+        ? this._trackSave(Promise.all([inflight, this._executeSave()]).then(() => {}))
+        : inflight.then(() => this.saveToFirestore());
 
     flush.catch(err => {
       console.warn('Best-effort save on unload failed:', err);
@@ -1486,10 +1494,16 @@ export class FireProvider extends ObservableV2<any> {
     // 'epoch-changed' / 'squashed' payload surfaces.
     if (this._epochFenced) return Promise.resolve();
 
-    this._inflightSave = this._executeSave().finally(() => {
-      this._inflightSave = null;
+    return this._trackSave(this._executeSave());
+  }
+
+  /** Makes `save` the in-flight save until it settles or another replaces it */
+  private _trackSave(save: Promise<void>): Promise<void> {
+    const tracked: Promise<void> = save.finally(() => {
+      if (this._inflightSave === tracked) this._inflightSave = null;
     });
-    return this._inflightSave;
+    this._inflightSave = tracked;
+    return tracked;
   }
 
   /**

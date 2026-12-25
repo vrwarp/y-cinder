@@ -550,24 +550,6 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
             })
             .filter((h): h is { ref: DocumentReference; val: Uint8Array } => h !== null);
 
-        // Nothing new to add: a fold would only re-merge base + history at
-        // O(document) cost, so unless one is due the cycle ends here (late
-        // lock winners, app compact() calls and squash() arrive with
-        // nothing pending). Old-epoch documents are still removed.
-        if (updatesToProcess.length === 0 && !shouldFoldWithoutUpdates({
-            hasBase,
-            historyCount: historyToMerge.length,
-            historyTruncated,
-            historyFoldThreshold,
-        })) {
-            if (staleRefs.length > 0) {
-                const deletedRefs = await deleteStaleEpochDocs(db, path, uid, staleRefs);
-                await reclaimUpdateBlobs(ctx, blobsOf(updateBlobs, deletedRefs, updatesToProcess));
-                return { success: true, type: 'none' as const, updatesCompacted: staleRefs.length, historySegmentsMerged: 0 };
-            }
-            return { success: true, type: 'none' as const, updatesCompacted: 0, historySegmentsMerged: 0 };
-        }
-
         // A fold must merge a per-client prefix of the document. When
         // history extends past what one fold can merge, the pending updates
         // are newer than the segments left behind, so folding them in would
@@ -577,6 +559,27 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
         // Such a fold takes base + the oldest history only; the updates
         // wait for a later cycle.
         const updatesToFold = historyTruncated ? [] : updatesToProcess;
+
+        // Nothing new to add: a fold would only re-merge base + history at
+        // O(document) cost, so unless one is due the cycle ends here (late
+        // lock winners, app compact() calls and squash() arrive with
+        // nothing pending). So does a fold left with nothing to merge, as
+        // the oldest segments all belong to an old epoch: it would upload a
+        // snapshot no commit follows. Old-epoch documents are still removed.
+        const nothingToFold = updatesToFold.length === 0 && historyToMerge.length === 0;
+        if (nothingToFold || (updatesToProcess.length === 0 && !shouldFoldWithoutUpdates({
+            hasBase,
+            historyCount: historyToMerge.length,
+            historyTruncated,
+            historyFoldThreshold,
+        }))) {
+            if (staleRefs.length > 0) {
+                const deletedRefs = await deleteStaleEpochDocs(db, path, uid, staleRefs);
+                await reclaimUpdateBlobs(ctx, blobsOf(updateBlobs, deletedRefs, updatesToProcess));
+                return { success: true, type: 'none' as const, updatesCompacted: staleRefs.length, historySegmentsMerged: 0 };
+            }
+            return { success: true, type: 'none' as const, updatesCompacted: 0, historySegmentsMerged: 0 };
+        }
 
         // === FOLD: download base, merge all, upload new snapshot ===
         if (updatesToProcess.length === 0) {

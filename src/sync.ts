@@ -530,6 +530,7 @@ async function pullServerState(ctx: SyncContext): Promise<SyncResult & { localDi
                     processSnapshotMetadata(data, snapshotSVMap);
                 }
                 let legacySnapshotBlob: Uint8Array | null = null;
+                let fingerprintDownload: Promise<void> | undefined;
 
                 // The delete-set fingerprint written by compaction is a
                 // structs-empty update. Treating it as a regular update both
@@ -543,25 +544,30 @@ async function pullServerState(ctx: SyncContext): Promise<SyncResult & { localDi
                     // Cloud Storage. Download it: it is O(delete-set) and its
                     // absence would cost far more — the push guard could not
                     // prove coverage, so EVERY reconnect would write a
-                    // spurious O(delete-set) update document.
-                    try {
-                        const buffer = await getBytes(ref(ctx.storage, data.deleteSetStoragePath));
-                        pendingUpdates.push({
-                            type: 'update',
-                            data: { update: new Uint8Array(buffer), epoch: serverEpoch },
-                            priority: 2,
-                            fingerprint: true,
-                        });
-                    } catch (dsErr) {
-                        // Coverage falls back to the other server blobs; worst
-                        // case is a redundant (idempotent) push.
-                        console.warn("Failed to download delete-set fingerprint", dsErr);
-                        // The deletions are missing, though, when the local
-                        // doc covers the snapshot's clocks and skips it: the
-                        // snapshot listener must not take this version for
-                        // processed, but fetch them (it retries).
-                        snapshotVersion = null;
-                    }
+                    // spurious O(delete-set) update document. It arrives
+                    // beside the fold tail or snapshot below (awaited after
+                    // them) and never rejects.
+                    const downloadFingerprint = async () => {
+                        try {
+                            const buffer = await getBytes(ref(ctx.storage, data.deleteSetStoragePath));
+                            pendingUpdates.push({
+                                type: 'update',
+                                data: { update: new Uint8Array(buffer), epoch: serverEpoch },
+                                priority: 2,
+                                fingerprint: true,
+                            });
+                        } catch (dsErr) {
+                            // Coverage falls back to the other server blobs; worst
+                            // case is a redundant (idempotent) push.
+                            console.warn("Failed to download delete-set fingerprint", dsErr);
+                            // The deletions are missing, though, when the local
+                            // doc covers the snapshot's clocks and skips it: the
+                            // snapshot listener must not take this version for
+                            // processed, but fetch them (it retries).
+                            snapshotVersion = null;
+                        }
+                    };
+                    fingerprintDownload = downloadFingerprint();
                 }
 
                 // Fetch snapshot from Cloud Storage if available
@@ -627,6 +633,8 @@ async function pullServerState(ctx: SyncContext): Promise<SyncResult & { localDi
                         processSnapshotMetadata(data, snapshotSVMap);
                     }
                 }
+
+                await fingerprintDownload;
             }
         }
         // The Storage downloads above can take seconds: a provider destroyed

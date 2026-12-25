@@ -665,14 +665,9 @@ export class FireProvider extends ObservableV2<any> {
       this._epoch = result.epoch;
       this._stopSyncing();
 
-      let localState: Uint8Array | null = null;
-      try {
-        localState = Y.encodeStateAsUpdate(this.doc);
-      } catch (e) {
-        console.error('Failed to encode local state for squashed event', e);
+      if (this._observers.has('squashed')) {
+        this.emit('squashed', [{ epoch: result.epoch, localState: this._encodeLocalState() }]);
       }
-
-      this.emit('squashed', [{ epoch: result.epoch, localState }]);
     }
     return result;
   }
@@ -690,18 +685,27 @@ export class FireProvider extends ObservableV2<any> {
     if (this._epochFenced || this._isDestroyed) return;
     this._stopSyncing();
 
-    let localState: Uint8Array | null = null;
-    try {
-      localState = Y.encodeStateAsUpdate(this.doc);
-    } catch (e) {
-      console.error('Failed to encode local state for epoch-changed event', e);
+    if (this._observers.has('epoch-changed')) {
+      this.emit('epoch-changed', [{
+        previousEpoch: this._epoch,
+        epoch: serverEpoch,
+        localState: this._encodeLocalState(),
+      }]);
     }
+  }
 
-    this.emit('epoch-changed', [{
-      previousEpoch: this._epoch,
-      epoch: serverEpoch,
-      localState,
-    }]);
+  /**
+   * The full local state an epoch event carries (null if it cannot be
+   * encoded). O(document) on the main thread: only for an event someone
+   * listens to.
+   */
+  private _encodeLocalState(): Uint8Array | null {
+    try {
+      return Y.encodeStateAsUpdate(this.doc);
+    } catch (e) {
+      console.error('Failed to encode local state for epoch event', e);
+      return null;
+    }
   }
 
   /**

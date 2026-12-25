@@ -83,32 +83,53 @@ export async function measureClockSkew(
     }
 }
 
+/** How long a probe write may stay unacknowledged before its delete is queued */
+const PROBE_ACK_TIMEOUT_MS = 30_000;
+
 /**
  * One clock-skew probe (see measureClockSkew); rejects when it fails.
+ *
+ * With a persistent cache, a write made offline is sent in a later session if
+ * the app closes first, and nothing chained on its ack ever runs. So the
+ * delete of an overdue probe is queued behind it, and the skew is measured
+ * with a second probe once the first is acknowledged.
  */
 async function probeClockSkew(
     db: Firestore,
     path: string,
-    uid: string
+    uid: string,
+    isSecondProbe = false
 ): Promise<number> {
     const maintCollection = collection(db, path, FIRESTORE_PATHS.MAINTENANCE);
     const tempRef = doc(maintCollection); // let firestore generate secure id
     const tempId = `skew_${uid}_${tempRef.id}`;
     const ref = doc(maintCollection, tempId);
 
-    try {
-        await setDoc(ref, { t: serverTimestamp() });
-        const snap = await getDoc(ref);
-        const data = snap.data();
-
-        // P1.6 FIX: Cleanup in finally ensures doc removed even on errors
-        return offsetFromProbe(readProbeServerTime(data), Date.now());
-    } finally {
-        // P1.6 FIX: Always attempt cleanup to prevent orphaned docs
+    let deleteQueued = false;
+    const queueDelete = () => {
+        deleteQueued = true;
         deleteDoc(ref).catch((e) => {
             console.warn("Failed to clean up clock skew document:", e);
         });
+    };
+    const overdue = isSecondProbe ? undefined : setTimeout(queueDelete, PROBE_ACK_TIMEOUT_MS);
+
+    try {
+        await setDoc(ref, { t: serverTimestamp() });
+        clearTimeout(overdue);
+        if (!deleteQueued) {
+            const snap = await getDoc(ref);
+            const data = snap.data();
+
+            // P1.6 FIX: Cleanup in finally ensures doc removed even on errors
+            return offsetFromProbe(readProbeServerTime(data), Date.now());
+        }
+    } finally {
+        clearTimeout(overdue);
+        // P1.6 FIX: Always attempt cleanup to prevent orphaned docs
+        if (!deleteQueued) queueDelete();
     }
+    return probeClockSkew(db, path, uid, true);
 }
 
 /** Clock-skew measurements shared per Firestore instance (see sharedClockOffset) */

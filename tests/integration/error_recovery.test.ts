@@ -40,14 +40,24 @@ describe('FireProvider Error Recovery (Emulator)', () => {
     let app: any;
     let db: any;
 
+    const live: FireProvider[] = [];
+
     const createProvider = (doc: Y.Doc, path: string, config: any = {}) => {
-        return new FireProvider({
+        const provider = new FireProvider({
             firebaseApp: app,
             ydoc: doc,
             path,
             ...config
         });
+        live.push(provider);
+        return provider;
     }
+
+    // Also covers failed tests: a live provider would keep listening and
+    // writing into later ones. destroy() is safe to repeat.
+    afterEach(async () => {
+        await Promise.all(live.splice(0).map(p => p.destroy()));
+    });
 
     beforeEach(async () => {
         const setup = await setupEmulator();

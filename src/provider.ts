@@ -64,6 +64,22 @@ export type { FireProviderConfig } from "./types";
 /** The update buffer, and how many entries it held, when initial sync read the local doc */
 type SyncCapture = { buffer: Uint8Array[]; count: number };
 
+/** A provider's wait for the shared clock offset; `notify` is cleared once it ends */
+type ClockOffsetWaiter = { notify: ((offset?: number) => void) | null };
+
+/**
+ * Reports a shared clock offset to `waiter` once it is measured.
+ *
+ * The measurement outlives the provider: offline it stays pending until the
+ * connection returns, and every callback registered on it stays reachable.
+ * This one references only the waiter (a function of its own, so that it
+ * shares no closure scope with the provider), which drops the provider when
+ * its wait ends.
+ */
+function notifyClockOffset(offset: Promise<number>, waiter: ClockOffsetWaiter): void {
+  void offset.then(value => waiter.notify?.(value));
+}
+
 /**
  * Yjs persistence provider for Firebase Firestore.
  * 
@@ -181,6 +197,8 @@ export class FireProvider extends ObservableV2<any> {
    * Measured on the first lock need (see _clockOffset), not before sync.
    */
   private _cachedClockOffset: number | undefined = undefined;
+  /** The wait for the shared clock offset, if any; ended early by destroy() */
+  private _clockOffsetWait: { done: Promise<void>; waiter: ClockOffsetWaiter } | null = null;
   /**
    * P0.5 FIX: The in-flight save operation, if any. Prevents concurrent
    * saves, and lets destroy() wait it out so a final flush is never
@@ -408,12 +426,27 @@ export class FireProvider extends ObservableV2<any> {
    * never uses it: the probe's write ack and read used to add 2 round trips
    * to every launch. The measurement is shared by every provider on the
    * same Firestore instance (see sharedClockOffset).
+   *
+   * @returns Resolves once _cachedClockOffset is set, or on destroy (then
+   *   it may still be undefined): the shared measurement can stay pending
+   *   for hours offline and must not keep a destroyed provider alive.
    */
-  private async _clockOffset(): Promise<number> {
-    if (this._cachedClockOffset === undefined) {
-      this._cachedClockOffset = await sharedClockOffset(this.db, this.path, this.uid);
+  private _clockOffset(): Promise<void> {
+    if (this._cachedClockOffset !== undefined || this._isDestroyed) return Promise.resolve();
+    if (!this._clockOffsetWait) {
+      const waiter: ClockOffsetWaiter = { notify: null };
+      const done = new Promise<void>(resolve => {
+        waiter.notify = (offset) => {
+          waiter.notify = null;
+          this._clockOffsetWait = null;
+          if (offset !== undefined) this._cachedClockOffset = offset;
+          resolve();
+        };
+      });
+      this._clockOffsetWait = { done, waiter };
+      notifyClockOffset(sharedClockOffset(this.db, this.path, this.uid), waiter);
     }
-    return this._cachedClockOffset;
+    return this._clockOffsetWait.done;
   }
 
   /**
@@ -440,6 +473,7 @@ export class FireProvider extends ObservableV2<any> {
       clearTimeout(timerId);
     }
     if (this._cachedClockOffset === undefined) {
+      if (this._isDestroyed) return false;
       console.warn(`Clock skew not measured after ${DEFAULTS.CLOCK_SKEW_PROBE_TIMEOUT_MS}ms (client offline?), skipping the lock`);
       return false;
     }
@@ -759,6 +793,8 @@ export class FireProvider extends ObservableV2<any> {
     // An initial sync waiting for local persistence returns now (it
     // re-checks isDestroyed) instead of when the timeout fires
     this._endLocalReadyWait?.();
+    // Nor does anything keep waiting for the clock offset (see _clockOffset)
+    this._clockOffsetWait?.waiter.notify?.();
 
     // Clear all listeners
     this._unsubscribers.forEach(unsub => unsub());

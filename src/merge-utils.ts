@@ -43,7 +43,8 @@ interface WorkerResponse {
 
 // Worker instance (lazily initialized, singleton)
 let mergeWorker: Worker | null = null;
-// Object URL the worker was created from; revoked once the worker is gone
+// Object URL the worker was created from; revoked once the worker has
+// loaded its script, or is gone
 let workerUrl: string | null = null;
 let workerInitialized = false;
 let workerSupported = true; // Assume supported until proven otherwise
@@ -162,6 +163,9 @@ function initWorker(): boolean {
             const { id, result, stateVector, dsUpdate, error, type } = event.data;
 
             if (type === 'ready') {
+                // The script is loaded: release the blob holding a second
+                // copy of it instead of keeping it for the worker's life
+                revokeWorkerUrl();
                 console.debug('Merge worker ready');
                 return;
             }

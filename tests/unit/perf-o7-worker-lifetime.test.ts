@@ -168,3 +168,23 @@ describe('a request that times out', () => {
         expect(FakeWorker.instances).toHaveLength(1);
     });
 });
+
+describe('the worker script object URL', () => {
+    it('is revoked once the worker has loaded, not kept for its lifetime', async () => {
+        const mod = await loadModule();
+        expect(mod.isWorkerMergeAvailable()).toBe(true);
+        // Revoking earlier could fail the worker's script fetch
+        expect(revoke).not.toHaveBeenCalled();
+
+        FakeWorker.instances[0].onmessage?.({ data: { type: 'ready' } });
+        expect(revoke.mock.calls).toEqual([['blob:fake-0']]);
+
+        // The worker keeps working, and stopping it does not revoke again
+        const promise = mod.mergeUpdatesAsync([update()]);
+        const result = update();
+        FakeWorker.instances[0].respond(0, { result });
+        expect(await promise).toBe(result);
+        mod.terminateMergeWorker();
+        expect(revoke).toHaveBeenCalledTimes(1);
+    });
+});

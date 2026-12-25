@@ -246,6 +246,49 @@ function requireServerRead(snapshot: { metadata?: { fromCache?: boolean } }): vo
 }
 
 /**
+ * How many storage-backed updates initial sync downloads at a time: the
+ * connections a browser opens per host over HTTP/1.1.
+ */
+const MAX_PARALLEL_DOWNLOADS = 6;
+
+/**
+ * Downloads the payload of every storage-backed update into its item, so
+ * the items keep their order whichever download finishes first.
+ *
+ * An update whose blob is gone keeps no payload: it cannot be applied, and
+ * the steps that follow ignore it.
+ *
+ * @param storage - Firebase Storage instance.
+ * @param items - The update items read so far.
+ * @throws The first download error a later attempt may get past; no further
+ *   download starts after it.
+ */
+async function downloadUpdateBlobs(storage: FirebaseStorage, items: PendingUpdate[]): Promise<void> {
+    const queue = items.filter(({ data }) => data.updateStoragePath && !data.update);
+    let next = 0;
+    const downloadNext = async () => {
+        while (next < queue.length) {
+            const { data } = queue[next++];
+            try {
+                const buffer = await getBytes(ref(storage, data.updateStoragePath));
+                data.update = new Uint8Array(buffer);
+            } catch (storageErr) {
+                console.error(`Failed to download storage-backed update: ${data.updateStoragePath}`, storageErr);
+                // Skipping would still report success and move the listener
+                // cursor past this update, so nothing would ever fetch it
+                // again — propagate so the sync retry logic in provider.ts
+                // handles backoff/retry. Only a blob that is gone is skipped.
+                if (!isPermanentDownloadError(storageErr)) {
+                    next = queue.length;
+                    throw storageErr;
+                }
+            }
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL_DOWNLOADS, queue.length) }, downloadNext));
+}
+
+/**
  * Pending update item during sync.
  */
 
@@ -325,24 +368,6 @@ export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> 
                 for (const snap of docs) {
                     const data = snap.data();
                     if (data) {
-                        // Download storage-backed update if present
-                        if (data.updateStoragePath && !data.update) {
-                            try {
-                                const storageRef = ref(ctx.storage, data.updateStoragePath);
-                                const buffer = await getBytes(storageRef);
-                                data.update = new Uint8Array(buffer);
-                            } catch (storageErr) {
-                                console.error(`Failed to download storage-backed update: ${data.updateStoragePath}`, storageErr);
-                                // Skipping would still report success and move the listener
-                                // cursor past this update, so nothing would ever fetch it
-                                // again — propagate so the sync retry logic in provider.ts
-                                // handles backoff/retry. Only a blob that is gone is skipped.
-                                if (!isPermanentDownloadError(storageErr)) {
-                                    throw storageErr;
-                                }
-                                continue; // Skip this update — cannot apply without data
-                            }
-                        }
                         // Metadata is folded into the server state vector
                         // only after the epoch is known (main doc read) —
                         // foreign-epoch documents must not contribute.
@@ -365,6 +390,10 @@ export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> 
                 hasMoreUpdates = hasMorePages(docs.length, BATCH_SIZE) && cursorIndex === docs.length - 1;
             }
         }
+
+        // Must finish before history is read: a compaction that reclaims a
+        // blob meanwhile moved its content to the tiers read next.
+        await downloadUpdateBlobs(ctx.storage, pendingUpdates);
 
         // 2. Fetch History Segments (Tier 2) with pagination (P0.1 fix)
         let lastHistoryDoc: QueryDocumentSnapshot | null = null;

@@ -225,6 +225,7 @@ export interface SyncResult {
      * snapshot listener so its initial delivery — the state initial sync
      * just processed — is skipped instead of re-applying the delete-set
      * fingerprint (an O(delete-set) cost that grows with document age).
+     * Null when that fingerprint could not be downloaded.
      */
     snapshotVersion: number | null;
     /** Server epoch at sync time (0 for documents that never squashed) */
@@ -555,6 +556,11 @@ async function pullServerState(ctx: SyncContext): Promise<SyncResult & { localDi
                         // Coverage falls back to the other server blobs; worst
                         // case is a redundant (idempotent) push.
                         console.warn("Failed to download delete-set fingerprint", dsErr);
+                        // The deletions are missing, though, when the local
+                        // doc covers the snapshot's clocks and skips it: the
+                        // snapshot listener must not take this version for
+                        // processed, but fetch them (it retries).
+                        snapshotVersion = null;
                     }
                 }
 

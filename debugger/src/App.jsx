@@ -145,33 +145,9 @@ function App() {
     setError(null);
     const newCorrupted = new Map();
     try {
-      const docRef = doc(db, docPath);
-      const docSnap = await getDoc(docRef);
-      if (docSnap.exists()) {
-        const data = docSnap.data();
-
-        // Fetch from Cloud Storage if configured
-        if (data.snapshotStoragePath && storage) {
-          try {
-            const sRef = storageRef(storage, data.snapshotStoragePath);
-            const buffer = await getBytes(sRef);
-            data.content = new Uint8Array(buffer);
-          } catch (e) {
-            console.error("Failed to load snapshot from storage", e);
-            newCorrupted.set('__base__', "Failed to load snapshot from storage: " + e.message);
-          }
-        }
-
-        setBaseDoc(data);
-        // Validate base snapshot
-        if (data.content) {
-          const err = validateBlob(data.content);
-          if (err) newCorrupted.set('__base__', err);
-        }
-      } else {
-        setBaseDoc(null);
-      }
-
+      // Same order as the provider's initial sync: compaction moves data from
+      // updates to history to the main document, so any other order can miss
+      // data that a concurrent compaction moves between two reads.
       const updatesRef = collection(db, `${docPath}/updates`);
       const updatesSnap = await getDocs(updatesRef);
       const updatesList = updatesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
@@ -211,6 +187,33 @@ function App() {
         const err = validateBlob(h.segment);
         if (err) newCorrupted.set(h.id, err);
       });
+
+      const docRef = doc(db, docPath);
+      const docSnap = await getDoc(docRef);
+      if (docSnap.exists()) {
+        const data = docSnap.data();
+
+        // Fetch from Cloud Storage if configured
+        if (data.snapshotStoragePath && storage) {
+          try {
+            const sRef = storageRef(storage, data.snapshotStoragePath);
+            const buffer = await getBytes(sRef);
+            data.content = new Uint8Array(buffer);
+          } catch (e) {
+            console.error("Failed to load snapshot from storage", e);
+            newCorrupted.set('__base__', "Failed to load snapshot from storage: " + e.message);
+          }
+        }
+
+        setBaseDoc(data);
+        // Validate base snapshot
+        if (data.content) {
+          const err = validateBlob(data.content);
+          if (err) newCorrupted.set('__base__', err);
+        }
+      } else {
+        setBaseDoc(null);
+      }
 
       setCorruptedIds(newCorrupted);
     } catch (e) {

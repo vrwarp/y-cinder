@@ -1019,7 +1019,9 @@ export class FireProvider extends ObservableV2<any> {
       onCompactionNeeded: () => this._compactOnTrigger(),
       getCompactionBackoffUntil: () => this._compactionBackoffUntil,
       onCompactionProgress: () => this._endCompactionBackoff(),
-      isDestroyed: () => this._isDestroyed,
+      // A re-sync the epoch fence overtook ends as on destroy: it would
+      // download for a doc that never syncs again and push its old epoch
+      isDestroyed: () => this._isDestroyed || this._epochFenced,
       // FIX: Wire listener error to event emitter and re-sync
       onListenerError: (error) => this._handleListenerError(error),
       storage: this.storage,

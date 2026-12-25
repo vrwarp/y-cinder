@@ -134,6 +134,32 @@ describe('snapshot listener: offloaded delete-set fingerprint', () => {
         expect(rec.applied).toBe(0);
     });
 
+    it('is not downloaded when the snapshot is: that carries every deletion', async () => {
+        writer.getText('t').insert(11, '!');
+        writer.getText('t').delete(0, 6);
+        deliverFold(2);
+        expect(rec.downloads).toEqual(['snapshot_v2']);
+
+        rec.pending.get('snapshot_v2')![0].resolve(Y.encodeStateAsUpdate(writer));
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.waitFor(() => expect(reader.getText('t').toString()).toBe('world!'));
+        expect(rec.downloads).toEqual(['snapshot_v2']);
+    });
+
+    it('still brings the deletions when the snapshot is lost', async () => {
+        vi.spyOn(console, 'error').mockImplementation(() => { });
+        writer.getText('t').insert(11, '!');
+        writer.getText('t').delete(0, 6);
+        const fingerprint = deliverFold(2);
+        rec.pending.get('snapshot_v2')![0].reject(missing());
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(rec.downloads).toEqual(['snapshot_v2', 'ds_v2']);
+        rec.pending.get('ds_v2')![0].resolve(fingerprint);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(reader.getText('t').toString()).toBe('world');
+    });
+
     it('a delivery replaced by a newer fold neither applies nor retries', async () => {
         writer.getText('t').delete(0, 6);
         const older = deliverFold(2);

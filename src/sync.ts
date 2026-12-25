@@ -1119,19 +1119,6 @@ export function createSnapshotListener(ctx: SyncContext, initialVersion: number 
             } catch (e) {
                 console.warn("Failed to apply snapshot delete-set fingerprint", e);
             }
-        } else if (data.deleteSetStoragePath) {
-            // Oversized fingerprint offloaded to Cloud Storage. Transient
-            // failures are retried: for a client that covers the snapshot
-            // it is the only source of the fold's deletions, and an
-            // unchanged main document is not delivered again.
-            try {
-                const buffer = await downloadWithRetry(storage, data.deleteSetStoragePath, deliveryStopped);
-                if (buffer === null || deliveryStopped()) return;
-                applyFingerprint(new Uint8Array(buffer));
-            } catch (e) {
-                if (deliveryStopped()) return;
-                console.warn("Failed to apply storage-backed delete-set fingerprint", e);
-            }
         }
         // Each check encodes and decodes the local state vector, which gains
         // an entry per session ever: repeat it only when the doc may have changed
@@ -1143,6 +1130,28 @@ export function createSnapshotListener(ctx: SyncContext, initialVersion: number 
             await applyFoldTail(storage, data, ydoc, tailStopped);
             if (tailStopped()) return;
             covered = localCoversSnapshot(data, ydoc);
+        }
+        // Oversized fingerprint offloaded to Cloud Storage. A snapshot
+        // carries its whole delete-set, so only a client that does not get
+        // the snapshot (here, or below once it proves unusable) fetches it.
+        // Transient failures are retried: it is then the only source of
+        // the fold's deletions, and an unchanged main document is not
+        // delivered again.
+        const applyOffloadedFingerprint = async (): Promise<void> => {
+            if (data.deleteSet || !data.deleteSetStoragePath) return;
+            try {
+                const buffer = await downloadWithRetry(storage, data.deleteSetStoragePath, deliveryStopped);
+                if (buffer === null || deliveryStopped()) return;
+                applyFingerprint(new Uint8Array(buffer));
+            } catch (e) {
+                if (deliveryStopped()) return;
+                console.warn("Failed to apply storage-backed delete-set fingerprint", e);
+            }
+        };
+        if (data.deleteSetStoragePath
+            && (covered || !data.snapshotStoragePath || ctx.corruptedDocIds?.has(`snapshot:${data.snapshotStoragePath}`))) {
+            await applyOffloadedFingerprint();
+            if (deliveryStopped()) return;
         }
         if (covered) {
             if (typeof data.version === 'number') {
@@ -1187,6 +1196,7 @@ export function createSnapshotListener(ctx: SyncContext, initialVersion: number 
                 ctx.corruptedDocIds?.add(snapshotKey);
                 lastQuarantinedPath = snapshotKey;
                 ctx.onCorruptedDocument?.(snapshotKey, storageErr instanceof Error ? storageErr : new Error(String(storageErr)));
+                await applyOffloadedFingerprint();
             }
         }
         // Handle Firestore Document Snapshot (legacy/small documents)

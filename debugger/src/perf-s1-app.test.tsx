@@ -148,4 +148,26 @@ describe('debugger App data loading', { timeout: 30000 }, () => {
         unmount();
         expect(deleteApp).toHaveBeenCalledTimes(1);
     });
+
+    it('applies history and updates oldest first, not in document ID order', async () => {
+        const applied: string[] = [];
+        const blob = (id: string, seconds: number) => ({
+            time: { seconds, nanoseconds: 0 },
+            bytes: { toUint8Array: () => { applied.push(id); return update(id); } },
+        });
+        const [a, b, c, d] = [blob('a', 2), blob('b', 1), blob('c', 2), blob('d', 1)];
+        h.collections = {
+            'test/doc1/history': [a, b].map((x, i) => ({ id: `h${i}`, data: { startTime: x.time, segment: x.bytes } })),
+            'test/doc1/updates': [c, d].map((x, i) => ({ id: `u${i}`, data: { createdAt: x.time, update: x.bytes } })),
+        };
+        h.main = null;
+        render(<App />);
+        await load();
+        await screen.findByText('ID: u0');
+        applied.length = 0;
+        fireEvent.click(screen.getByRole('button', { name: 'Deselect All' }));
+        applied.length = 0;
+        fireEvent.click(screen.getByRole('button', { name: 'Select All' }));
+        expect(applied.slice(0, 4)).toEqual(['b', 'a', 'd', 'c']);
+    });
 });

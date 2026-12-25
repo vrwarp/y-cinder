@@ -13,6 +13,10 @@ import { PendingStructsBanner } from './components/PendingStructsBanner';
 
 const DOWNLOAD_CONCURRENCY = 8;
 
+// Oldest first, by a Firestore Timestamp field
+const byTime = (field) => (a, b) =>
+  (a[field]?.seconds || 0) - (b[field]?.seconds || 0) || (a[field]?.nanoseconds || 0) - (b[field]?.nanoseconds || 0);
+
 function App() {
   const [docPath, setDocPath] = useState(import.meta.env.VITE_DEFAULT_DOC_PATH || 'test/doc1');
   const [projectId, setProjectId] = useState(import.meta.env.VITE_DEFAULT_PROJECT_ID || 'demo-y-cinder');
@@ -253,8 +257,10 @@ function App() {
     };
 
     if (useBaseDoc && baseDoc && baseDoc.content) applyUpdateData(baseDoc.content);
-    history.forEach(h => applyUpdateData(h.segment));
-    updates.forEach(u => {
+    // Documents arrive in ID order, which is random. Applied that way most
+    // updates wait as pending structs, which Yjs re-merges again and again
+    [...history].sort(byTime('startTime')).forEach(h => applyUpdateData(h.segment));
+    [...updates].sort(byTime('createdAt')).forEach(u => {
       if (selectedUpdateIds.has(u.id)) {
         applyUpdateData(u.update);
       }

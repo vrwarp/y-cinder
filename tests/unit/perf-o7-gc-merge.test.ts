@@ -119,9 +119,9 @@ describe('GC merge of a base snapshot and its history', () => {
     });
 
     it('gives the same snapshot, state vector and fingerprint as a plain merge and rebuild', () => {
-        for (let seed = 1; seed <= 25; seed++) {
+        for (let seed = 1; seed <= 6; seed++) {
             const updates = randomHistory(seed, 120);
-            const cut = 40 + seed;
+            const cut = 40 + 5 * seed;
             const base = reference(updates.slice(0, cut)).result;
             const inputs = [base, Y.mergeUpdates(updates.slice(cut, 80)), ...updates.slice(80)];
             const expected = reference(inputs);

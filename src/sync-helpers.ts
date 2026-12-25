@@ -12,7 +12,7 @@ import { Bytes } from "@firebase/firestore";
 import * as Y from "yjs";
 import { fromBase64 } from "lib0/buffer";
 import { FIREBASE_ORIGINS } from "./types";
-import { extractClockEnds, isUpdateRedundant, deleteSetContains } from "./update-metadata";
+import { extractClockEnds, isUpdateRedundant, deleteSetContains, decodeRunsAndDeletions } from "./update-metadata";
 import { diffUpdateAsync, isWorkerMergeAvailable } from "./merge-utils";
 
 /**
@@ -416,9 +416,9 @@ export function contiguousSnapshotCoverage(content: Uint8Array, serverSVMap: Map
  * pre-existing local content.
  *
  * Each update/history blob therefore contributes the [from, to) ranges
- * its structs hold per client (one `Y.decodeUpdate` walk, about the cost
- * of `Y.parseUpdateMeta`, which would report a delta segment merged
- * across a gap as one range), and a range only extends the coverage when
+ * its structs hold per client (one walk that builds no struct;
+ * `Y.parseUpdateMeta` would report a delta segment merged across a gap as
+ * one range), and a range only extends the coverage when
  * it starts within it. The base snapshot counts as [0, sv) and is never
  * parsed — it is O(document) and often not even downloaded; a fold stores
  * as sv only what the snapshot holds contiguously from clock 0 (see
@@ -439,37 +439,19 @@ export function buildServerCoverage(snapshotSVMap: Map<number, number>, items: P
             : item.type === 'update' ? item.data.update
                 : null;
         if (!raw) continue;
-        let structs: ReturnType<typeof Y.decodeUpdate>['structs'];
         try {
-            const decoded = Y.decodeUpdate(blobOf(raw));
-            structs = decoded.structs;
-            item.deletions = decoded.ds;
+            item.deletions = decodeRunsAndDeletions(blobOf(raw), (client, from, to) => {
+                const clientRanges = ranges.get(client);
+                if (clientRanges === undefined) {
+                    ranges.set(client, [[from, to]]);
+                } else {
+                    clientRanges.push([from, to]);
+                }
+            });
         } catch (e) {
             // A corrupted blob proves no coverage; worst case we push a
             // redundant (idempotent) diff.
             console.warn("Failed to parse server blob clock ranges", e);
-            continue;
-        }
-        // One range per run of contiguous structs: a merged blob (a delta
-        // segment over a gap) marks the clocks it lacks with a Skip, so
-        // its first and last clock do not bound what it holds.
-        let run: [number, number] | null = null;
-        let runClient = 0;
-        for (const struct of structs) {
-            if (struct instanceof Y.Skip) {
-                run = null;
-                continue;
-            }
-            const { client, clock } = struct.id;
-            if (run !== null && client === runClient && clock === run[1]) {
-                run[1] = clock + struct.length;
-                continue;
-            }
-            run = [clock, clock + struct.length];
-            runClient = client;
-            const clientRanges = ranges.get(client) || [];
-            clientRanges.push(run);
-            ranges.set(client, clientRanges);
         }
     }
 

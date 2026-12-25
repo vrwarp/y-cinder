@@ -188,18 +188,30 @@ function skipContent(decoder: decoding.Decoder, contentRef: number): number {
  *
  * @param clockEnds - Receives each client's end clock, as `Y.parseUpdateMeta`
  *                    reports it in `to`
+ * @param onRun - Receives each [from, to) range of contiguous clocks the
+ *                update holds; a Skip ends a range
  */
-function skipStructs(decoder: decoding.Decoder, clockEnds?: Map<number, number>): void {
+function skipStructs(
+    decoder: decoding.Decoder,
+    clockEnds?: Map<number, number>,
+    onRun?: (client: number, from: number, to: number) => void,
+): void {
     const clients = decoding.readVarUint(decoder);
     for (let i = 0; i < clients; i++) {
         const structs = decoding.readVarUint(decoder);
         const client = decoding.readVarUint(decoder);
         let clock = decoding.readVarUint(decoder);
+        let runStart = clock;
         for (let j = 0; j < structs; j++) {
             const info = decoding.readUint8(decoder);
             const contentRef = info & 0x1f;
             if (info === 10 || contentRef === 0) { // Skip or GC
-                clock += decoding.readVarUint(decoder);
+                const length = decoding.readVarUint(decoder);
+                if (info === 10) {
+                    if (clock > runStart) onRun?.(client, runStart, clock);
+                    runStart = clock + length;
+                }
+                clock += length;
                 continue;
             }
             if ((info & 0x80) !== 0) skipID(decoder); // origin
@@ -215,6 +227,7 @@ function skipStructs(decoder: decoding.Decoder, clockEnds?: Map<number, number>)
             clock += skipContent(decoder, contentRef);
         }
         if (structs > 0) clockEnds?.set(client, clock);
+        if (clock > runStart) onRun?.(client, runStart, clock);
     }
 }
 
@@ -250,6 +263,39 @@ export function decodeDeleteSet(update: Uint8Array): DeleteSet {
         return readDeleteSet(decoder);
     } catch (e) {
         return Y.decodeUpdate(update).ds;
+    }
+}
+
+/**
+ * The clock ranges an update's structs hold and its delete-set, from one walk
+ * that materializes no struct. A range ends at a Skip, so unlike clock ends
+ * the ranges show the gaps of a merged update.
+ *
+ * @param onRun - Receives each [from, to) range, only for an update that
+ *                parses whole. Ranges of one client may touch.
+ * @returns The delete-set
+ * @throws when Yjs cannot parse the update
+ */
+export function decodeRunsAndDeletions(
+    update: Uint8Array,
+    onRun: (client: number, from: number, to: number) => void,
+): DeleteSet {
+    // Held back until the whole update has parsed: a corrupt one proves nothing
+    const runs: [number, number, number][] = [];
+    try {
+        const decoder = decoding.createDecoder(update);
+        skipStructs(decoder, undefined, (client, from, to) => runs.push([client, from, to]));
+        const ds = readDeleteSet(decoder);
+        for (const run of runs) onRun(...run);
+        return ds;
+    } catch (e) {
+        const { structs, ds } = Y.decodeUpdate(update);
+        for (const struct of structs) {
+            if (struct instanceof Y.Skip) continue;
+            const { client, clock } = struct.id;
+            onRun(client, clock, clock + struct.length);
+        }
+        return ds;
     }
 }
 

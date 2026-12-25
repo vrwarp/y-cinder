@@ -2,8 +2,8 @@
  * Performance regression: the initial-sync push guard must not decode the
  * update and history blobs a second time.
  *
- * `buildServerCoverage` fully decodes every pending update and history
- * blob for its clock ranges. The push guard (`deleteSetCoveredByBlobs`,
+ * `buildServerCoverage` walks every pending update and history blob for
+ * its clock ranges. The push guard (`deleteSetCoveredByBlobs`,
  * `withoutServerDeletions`) then needs only their delete-sets, but used to
  * get the raw blobs and materialized all their structs again.
  *
@@ -56,9 +56,8 @@ describe('push guard after buildServerCoverage', () => {
     it('proves delete-set coverage without decoding any struct again', () => {
         const { doc, items } = fixture();
         expect(buildServerCoverage(new Map(), items).get(1)).toBe(Y.getState(doc.store, 1));
-        expect(probe.structs).toBeGreaterThanOrEqual(60);
+        expect(probe.structs).toBe(0);
 
-        probe.structs = 0;
         expect(deleteSetCoveredByBlobs(localDs(doc), () => collectServerBlobs(items))).toBe(true);
         expect(probe.structs).toBe(0);
     });

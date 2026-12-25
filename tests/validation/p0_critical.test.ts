@@ -88,19 +88,19 @@ describe('P0 Critical Issue Validation', () => {
 
             // Create a large number of update documents
             const numUpdates = 100;
-            for (let i = 0; i < numUpdates; i++) {
+            await Promise.all(Array.from({ length: numUpdates }, (_, i) => {
                 const tempDoc = new Y.Doc();
                 tempDoc.getText('x').insert(0, `update-${i}`);
                 const update = Y.encodeStateAsUpdate(tempDoc);
 
-                await addDoc(collection(db, path, 'updates'), {
+                return addDoc(collection(db, path, 'updates'), {
                     update: Bytes.fromUint8Array(update),
                     createdAt: serverTimestamp(),
                     createdBy: `client-${i}`,
                     clientIDs: [i],
                     clientClocks: [1],
                 });
-            }
+            }));
 
             const ydoc = new Y.Doc();
             const provider = createProvider(ydoc, path);
@@ -132,17 +132,17 @@ describe('P0 Critical Issue Validation', () => {
 
             // Create many history segments
             const numSegments = 50;
-            for (let i = 0; i < numSegments; i++) {
+            await Promise.all(Array.from({ length: numSegments }, (_, i) => {
                 const tempDoc = new Y.Doc();
                 tempDoc.getText('x').insert(0, `seg-${i}`);
                 const segment = Y.encodeStateAsUpdate(tempDoc);
 
-                await addDoc(collection(db, path, 'history'), {
+                return addDoc(collection(db, path, 'history'), {
                     segment: Bytes.fromUint8Array(segment),
                     startTime: serverTimestamp(),
                     endTime: serverTimestamp(),
                 });
-            }
+            }));
 
             const ydoc = new Y.Doc();
             const provider = createProvider(ydoc, path);
@@ -361,8 +361,7 @@ describe('P0 Critical Issue Validation', () => {
                 await new Promise(r => setTimeout(r, 5)); // Fast insertions
             }
 
-            // Wait for all saves to complete
-            await new Promise(r => setTimeout(r, 1000));
+            // destroy() flushes and awaits whatever is still unsaved
             await provider.destroy();
 
             // Verify with fresh client

@@ -22,7 +22,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { FireProvider } from '../../src/provider';
 import * as Y from 'yjs';
 import { setupEmulator, clearFirestore } from '../utils/emulator';
-import { waitForConditionTruthy, waitForConditionEquals } from '../utils/wait';
+import { waitForConditionTruthy, waitForConditionEquals, waitFor } from '../utils/wait';
 import {
     collection,
     addDoc,
@@ -177,13 +177,12 @@ describe('P1 High Priority Issue Validation', () => {
             await new Promise(r => setTimeout(r, 200));
 
             // Add more to trigger compaction to history
-            for (let i = 0; i < 10; i++) {
-                await addDoc(collection(db, path, 'updates'), {
+            await Promise.all(Array.from({ length: 10 }, () =>
+                addDoc(collection(db, path, 'updates'), {
                     update: Bytes.fromUint8Array(Y.encodeStateAsUpdate(new Y.Doc())),
                     createdAt: serverTimestamp(),
                     createdBy: 'test',
-                });
-            }
+                })));
 
             // Trigger compaction
             await provider.compact();
@@ -401,10 +400,10 @@ describe('P1 High Priority Issue Validation', () => {
             }
 
             // Wait for fire-and-forget deletes to complete
-            await new Promise(r => setTimeout(r, 500));
-
-            // Check maintenance collection
-            const maintenanceSnap = await getDocs(collection(db, path, 'maintenance'));
+            const maintenanceSnap = await waitFor(
+                () => getDocs(collection(db, path, 'maintenance')),
+                snap => snap.size === 0
+            );
 
             console.log(`P1.6: Orphaned maintenance docs: ${maintenanceSnap.size}`);
 

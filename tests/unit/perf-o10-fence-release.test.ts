@@ -30,6 +30,7 @@ vi.mock('@firebase/firestore', () => {
         orderBy: vi.fn(() => ({})),
         serverTimestamp: vi.fn(() => ({})),
         addDoc: fake.addDoc,
+        getDocFromServer: vi.fn(async () => ({ exists: () => false })),
         Bytes: { fromUint8Array: (bytes: Uint8Array) => ({ toUint8Array: () => bytes }) },
         onSnapshot: vi.fn((target: any, next: (s: any) => unknown) => {
             if (target.main) fake.mainDocListener = next;
@@ -38,7 +39,11 @@ vi.mock('@firebase/firestore', () => {
     };
 });
 
-vi.mock('@firebase/storage', () => ({ getStorage: vi.fn(() => ({})) }));
+vi.mock('@firebase/storage', () => ({
+    getStorage: vi.fn(() => ({})),
+    ref: vi.fn((_s: unknown, path: string) => path),
+    deleteObject: vi.fn(async () => undefined),
+}));
 
 vi.mock('../../src/sync', async (importOriginal) => {
     const actual = await importOriginal<typeof import('../../src/sync')>();
@@ -66,7 +71,10 @@ vi.mock('../../src/squash', async (importOriginal) => {
     return { ...actual, squashDocument: vi.fn(async () => ({ success: true, epoch: 1 })) };
 });
 
+import { deleteObject } from '@firebase/storage';
+import { getDocFromServer } from '@firebase/firestore';
 import { FireProvider } from '../../src/provider';
+import { compact as tieredCompaction } from '../../src/compaction';
 
 describe('epoch-fenced provider', () => {
     let provider: FireProvider;
@@ -130,6 +138,24 @@ describe('epoch-fenced provider', () => {
         expect(held()).toEqual({ updates: 0, timer: false });
         await provider.destroy();
         expect(fake.addDoc).not.toHaveBeenCalled();
+    });
+
+    it('drops the merged payloads of deferred blobs once it squashed, and still reclaims the blobs', async () => {
+        vi.mocked(tieredCompaction).mockImplementationOnce(async (ctx) => {
+            ctx.deferredUpdateBlobs!.push({ path: 'large/1.bin', pointer: {} as any, payload: new Uint8Array(1000) });
+            return { success: true, type: 'history', updatesCompacted: 1, historySegmentsMerged: 0 };
+        });
+        await provider.compact();
+        const deferred = (provider as any)._deferredUpdateBlobs;
+        expect(deferred[0].payload.byteLength).toBe(1000);
+
+        expect((await provider.squash()).success).toBe(true);
+        expect(deferred).toEqual([{ path: 'large/1.bin' }]);
+
+        await provider.destroy();
+        expect(deleteObject).toHaveBeenCalledWith('large/1.bin');
+        // Without a payload there is nothing to restore, so nothing to check
+        expect(getDocFromServer).not.toHaveBeenCalled();
     });
 
     it('encodes the document only for an event with a listener', async () => {

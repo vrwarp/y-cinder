@@ -724,6 +724,11 @@ export class FireProvider extends ObservableV2<any> {
       this._epoch = result.epoch;
       this._stopSyncing();
 
+      // Every pointer merged so far belongs to the old epoch. One that is
+      // re-sent now is deleted unread (see deleteUpdateBlobs), so only the
+      // paths destroy() reclaims are kept, not the merged payloads.
+      this._deferredUpdateBlobs.forEach((blob, i, blobs) => { blobs[i] = { path: blob.path }; });
+
       if (this._observers.has('squashed')) {
         this.emit('squashed', [{ epoch: result.epoch, localState: this._encodeLocalState() }]);
       }

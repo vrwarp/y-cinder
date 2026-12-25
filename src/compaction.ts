@@ -227,8 +227,7 @@ export async function compact(
     ctx: CompactionContext,
     attempt: number = 1
 ): Promise<CompactionResult> {
-    const { db, path, uid, lockTTL, compactionLimit, testHooks, cachedClockOffset, storage } = ctx;
-    const historyFoldThreshold = (ctx.historyFoldThreshold ?? DEFAULTS.HISTORY_FOLD_THRESHOLD) + (ctx.beforeSquash ? 1 : 0);
+    const { db, path, uid, lockTTL, cachedClockOffset, storage } = ctx;
 
     // The blobs earlier cycles left for this one: a peer's download that
     // raced their commit has had until now to finish (see
@@ -245,6 +244,29 @@ export async function compact(
     if (!hasLock) {
         return { success: true, type: 'none', updatesCompacted: 0, historySegmentsMerged: 0 };
     }
+
+    try {
+        return await runLockedCycle(ctx);
+    } catch (e: any) {
+        // The failed cycle has returned, so its O(document) buffers are
+        // free while the retry backs off and downloads its own.
+        return await handleCompactionError(ctx, e, attempt);
+    } finally {
+        await releaseLock({ db, path, uid });
+    }
+}
+
+/**
+ * One attempt at a compaction cycle, run while this client holds the lock.
+ * Throws when the attempt fails; compact() then decides about a retry.
+ */
+async function runLockedCycle(ctx: CompactionContext): Promise<CompactionResult> {
+    const { db, path, uid, compactionLimit, testHooks, storage } = ctx;
+    const historyFoldThreshold = (ctx.historyFoldThreshold ?? DEFAULTS.HISTORY_FOLD_THRESHOLD) + (ctx.beforeSquash ? 1 : 0);
+    // Blobs this cycle uploaded, until a committed main document names them.
+    let uncommittedBlobs: string[] = [];
+    // The snapshot blob this cycle's transaction tried to commit, if it got that far.
+    let attemptedSnapshot: string | null = null;
 
     try {
         // Fetch work items.
@@ -545,18 +567,21 @@ export async function compact(
         const storagePath = foldSnapshotPath(path, nextVersion, attemptId);
 
         // Upload candidate blob to Cloud Storage first
-        // It is safe to upload first because if transaction fails, it just leaves an orphaned file that we ignore.
+        // It is safe to upload first because if transaction fails, it just leaves an orphaned file that nothing
+        // names (deleted below, see discardFoldBlobs).
         // The path is unique to this attempt: if we lose the lock while
         // uploading, another client may commit the same version, and a
         // version-derived name would let our late upload replace its blob.
         // The blob is gzipped in the merge worker (about 3x smaller); the
         // metadata above was derived from the raw candidate.
         await uploadBlob(storage, storagePath, candidate);
+        uncommittedBlobs.push(storagePath);
 
         let deleteSetStoragePath: string | null = null;
         if (oversizedDeleteSet) {
             deleteSetStoragePath = foldDeleteSetPath(path, nextVersion, attemptId);
             await uploadBlob(storage, deleteSetStoragePath, oversizedDeleteSet);
+            uncommittedBlobs.push(deleteSetStoragePath);
         }
 
         // A client that held the replaced snapshot lacks only what this
@@ -573,8 +598,12 @@ export async function compact(
                 inlineDeleteSetBytes: deleteSetUpdate?.byteLength ?? 0,
             })
             : null;
+        if (foldTail) {
+            uncommittedBlobs.push(foldTail.storagePath);
+        }
 
         // === STEP 4: Transaction ===
+        attemptedSnapshot = storagePath;
         const { result, deletedRefs } = await performCompactionTransaction({
             db,
             path,
@@ -590,6 +619,7 @@ export async function compact(
             foldTail,
             expectedVersion: currentVersion,
         });
+        uncommittedBlobs = [];
         await reclaimUpdateBlobs(ctx, blobsOf(updateBlobs, deletedRefs, updatesToProcess));
 
         // Garbage Collect Old Storage Snapshot (and its delete-set and tail blobs,
@@ -613,10 +643,56 @@ export async function compact(
 
         return result;
 
-    } catch (e: any) {
-        return await handleCompactionError(ctx, e, attempt);
-    } finally {
-        await releaseLock({ db, path, uid });
+    } catch (e) {
+        if (uncommittedBlobs.length > 0) {
+            await discardFoldBlobs(ctx, uncommittedBlobs, attemptedSnapshot);
+        }
+        throw e;
+    }
+}
+
+/**
+ * Deletes the blobs of a fold that failed after uploading them. Their names
+ * are unique to the attempt, so nothing else ever reads or deletes them:
+ * left alone, every failed attempt kept a whole snapshot in billed Storage
+ * forever.
+ *
+ * A commit that failed here may still have landed (its ack was lost), and
+ * the blobs are then the live snapshot. So once a commit was attempted, the
+ * server's main document is read first and the blobs go only if it does not
+ * name them. That read also rewrites the lock while it is ours: a commit
+ * still in flight verifies the lock document it read, and can no longer
+ * land after the check.
+ *
+ * Best effort: a failure only leaves the orphans, and the cycle fails with
+ * its own error either way.
+ *
+ * @param blobPaths - The uploaded blobs
+ * @param attemptedSnapshot - The snapshot blob the fold's transaction tried
+ *                            to commit, or null when it never started
+ */
+async function discardFoldBlobs(
+    ctx: Pick<CompactionContext, 'db' | 'path' | 'uid' | 'storage'>,
+    blobPaths: string[],
+    attemptedSnapshot: string | null
+): Promise<void> {
+    const { db, path, uid, storage } = ctx;
+    try {
+        if (attemptedSnapshot !== null) {
+            const committed = await runTransaction(db, async (transaction) => {
+                const lockRef = doc(db, path, FIRESTORE_PATHS.LOCK_COMPACTION);
+                const lockSnap = await transaction.get(lockRef);
+                const mainSnap = await transaction.get(doc(db, path));
+                if (lockSnap.exists() && lockSnap.data().owner === uid) {
+                    transaction.update(lockRef, { createdAt: serverTimestamp() });
+                }
+                return mainSnap.exists() && mainSnap.data().snapshotStoragePath === attemptedSnapshot;
+            });
+            if (committed) return;
+        }
+        await Promise.all(blobPaths.map(blobPath => deleteObject(ref(storage, blobPath))));
+    } catch (err) {
+        console.warn(`Failed to discard the blobs of a failed fold for ${path}`, err);
     }
 }
 

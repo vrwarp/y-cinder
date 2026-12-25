@@ -1,0 +1,224 @@
+/**
+ * The Cloud Storage traffic of one compaction cycle: which blobs a fold
+ * leaves behind when it fails, what it uploads, downloads and deletes at the
+ * same time, and which payloads it keeps in memory meanwhile.
+ *
+ * compact() runs for real against an in-memory Firestore and Storage, so
+ * the order of the calls is observable without an emulator.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as Y from 'yjs';
+
+const fake = vi.hoisted(() => ({
+    docs: new Map<string, Record<string, any>>(),
+    blobs: new Map<string, Uint8Array>(),
+    /** Every Storage call and transaction, in order: "upload:<path>", ... */
+    log: [] as string[],
+    DELETE: { sentinel: 'deleteField' },
+    nextId: 0,
+    /** Awaited inside the Storage call named, before it takes effect. */
+    onStorage: null as null | ((op: string, path: string) => unknown),
+    /** Called in place of applying a transaction's writes. */
+    onCommit: null as null | ((apply: () => void, writes: string[]) => unknown),
+    onQuery: null as null | ((path: string) => unknown),
+}));
+
+vi.mock('@firebase/firestore', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('@firebase/firestore')>();
+    const snapOf = (path: string) => {
+        const data = fake.docs.get(path);
+        return {
+            id: path.split('/').pop(),
+            ref: { path, id: path.split('/').pop() },
+            metadata: { hasPendingWrites: false },
+            exists: () => data !== undefined,
+            data: () => data && { ...data },
+        };
+    };
+    const matching = (q: { path: string; limit?: number }) => [...fake.docs.keys()]
+        .filter(p => p.startsWith(`${q.path}/`) && !p.slice(q.path.length + 1).includes('/'))
+        .slice(0, q.limit ?? Infinity);
+    const write = (path: string, data: Record<string, any>, merge: boolean) => {
+        const next = { ...(merge ? fake.docs.get(path) : {}), ...data };
+        for (const key of Object.keys(next)) if (next[key] === fake.DELETE) delete next[key];
+        fake.docs.set(path, next);
+    };
+    return {
+        ...actual,
+        collection: (_db: unknown, ...segments: string[]) => ({ path: segments.join('/') }),
+        doc: (parent: any, ...segments: string[]) => {
+            const path = segments.length > 0 ? segments.join('/') : `${parent.path}/auto-${fake.nextId++}`;
+            return { path, id: path.split('/').pop() };
+        },
+        orderBy: () => ({}),
+        limit: (n: number) => ({ limit: n }),
+        query: (coll: { path: string }, ...constraints: any[]) => Object.assign({ path: coll.path }, ...constraints),
+        serverTimestamp: () => ({ toMillis: () => Date.now() }),
+        deleteField: () => fake.DELETE,
+        getDoc: async (ref: { path: string }) => snapOf(ref.path),
+        getDocFromServer: async (ref: { path: string }) => snapOf(ref.path),
+        getDocs: async (q: any) => {
+            await fake.onQuery?.(q.path);
+            const docs = matching(q).map(snapOf);
+            return { docs, size: docs.length, empty: docs.length === 0 };
+        },
+        getCountFromServer: async (q: any) => ({ data: () => ({ count: matching(q).length }) }),
+        runTransaction: async (_db: unknown, body: (t: any) => Promise<unknown>) => {
+            const writes: (() => void)[] = [];
+            const names: string[] = [];
+            const queue = (name: string, op: () => void) => { names.push(name); writes.push(op); };
+            const result = await body({
+                get: async (ref: { path: string }) => snapOf(ref.path),
+                set: (ref: any, data: any, options?: any) => queue(`set:${ref.path}`, () => write(ref.path, data, !!options?.merge)),
+                update: (ref: any, data: any) => queue(`update:${ref.path}`, () => write(ref.path, data, true)),
+                delete: (ref: any) => queue(`delete:${ref.path}`, () => { fake.docs.delete(ref.path); }),
+            });
+            const apply = () => writes.forEach(op => op());
+            if (fake.onCommit) await fake.onCommit(apply, names); else apply();
+            fake.log.push(`commit:${names.join(',')}`);
+            return result;
+        },
+    };
+});
+
+vi.mock('@firebase/storage', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('@firebase/storage')>();
+    const notFound = (path: string) => Object.assign(new Error(`no blob ${path}`), { code: 'storage/object-not-found' });
+    return {
+        ...actual,
+        ref: (_storage: unknown, fullPath: string) => ({ fullPath }),
+        uploadBytes: async ({ fullPath }: { fullPath: string }, data: Uint8Array) => {
+            fake.log.push(`upload:${fullPath}`);
+            await fake.onStorage?.('upload', fullPath);
+            fake.blobs.set(fullPath, new Uint8Array(data));
+            fake.log.push(`uploaded:${fullPath}`);
+        },
+        getBytes: async ({ fullPath }: { fullPath: string }) => {
+            fake.log.push(`download:${fullPath}`);
+            await fake.onStorage?.('download', fullPath);
+            const blob = fake.blobs.get(fullPath);
+            if (!blob) throw notFound(fullPath);
+            fake.log.push(`downloaded:${fullPath}`);
+            return blob.slice().buffer;
+        },
+        deleteObject: async ({ fullPath }: { fullPath: string }) => {
+            fake.log.push(`remove:${fullPath}`);
+            await fake.onStorage?.('remove', fullPath);
+            if (!fake.blobs.delete(fullPath)) throw notFound(fullPath);
+            fake.log.push(`removed:${fullPath}`);
+        },
+    };
+});
+
+// Blobs are stored raw, so that a test can put its own into the fake Storage.
+vi.mock('../../src/gzip', () => ({ gzipBlob: async () => { throw new Error('no compression in this test'); } }));
+
+import { Bytes } from '@firebase/firestore';
+import { compact, CompactionContext } from '../../src/compaction';
+
+const PATH = 'docs/d';
+const LOCK = `${PATH}/metadata/lock_compaction`;
+
+const context = (overrides: Partial<CompactionContext> = {}): CompactionContext => ({
+    db: {} as any,
+    storage: {} as any,
+    path: PATH,
+    uid: 'me',
+    lockTTL: 60_000,
+    cachedClockOffset: 0,
+    compactionLimit: 500,
+    isDestroyed: () => false,
+    historyFoldThreshold: 1, // always fold
+    ...overrides,
+});
+
+const writer = () => {
+    const ydoc = new Y.Doc();
+    let n = 0;
+    return {
+        ydoc,
+        /** One edit, as the update a client would send. */
+        edit(key = `k${n}`): Uint8Array {
+            const before = Y.encodeStateVector(ydoc);
+            ydoc.getMap('m').set(key, `value-${n++}`);
+            return Y.encodeStateAsUpdate(ydoc, before);
+        },
+    };
+};
+
+let updateCount = 0;
+const addInline = (update: Uint8Array) => {
+    fake.docs.set(`${PATH}/updates/u${String(updateCount++).padStart(4, '0')}`, { update: Bytes.fromUint8Array(update), createdAt: 1, epoch: 0 });
+};
+const addOffloaded = (update: Uint8Array): string => {
+    const id = `u${String(updateCount++).padStart(4, '0')}`;
+    const blobPath = `${PATH}/large_updates/${id}.bin`;
+    fake.blobs.set(blobPath, update);
+    fake.docs.set(`${PATH}/updates/${id}`, { updateStoragePath: blobPath, createdAt: 1, epoch: 0 });
+    return blobPath;
+};
+const foldBlobs = () => [...fake.blobs.keys()].filter(p => !p.includes('/large_updates/'));
+
+beforeEach(() => {
+    fake.docs.clear();
+    fake.blobs.clear();
+    fake.log.length = 0;
+    fake.onStorage = fake.onCommit = fake.onQuery = null;
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'debug').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+});
+
+afterEach(() => {
+    vi.restoreAllMocks();
+});
+
+describe('blobs of a failed fold', () => {
+    it('are deleted when the commit finds the lock gone', async () => {
+        const w = writer();
+        addInline(w.edit());
+        fake.onStorage = (op) => {
+            if (op === 'upload') fake.docs.set(LOCK, { owner: 'someone-else', createdAt: { toMillis: () => Date.now() } });
+        };
+
+        const result = await compact(context({ maxDeleteSetFieldBytes: 0 }));
+
+        expect(result.success).toBe(false);
+        expect(fake.log.filter(l => l.startsWith('uploaded:'))).toHaveLength(2); // snapshot + delete set
+        expect(foldBlobs()).toEqual([]);
+        expect(fake.docs.get(LOCK)?.owner).toBe('someone-else');
+        expect([...fake.docs.keys()].filter(p => p.includes('/updates/'))).toHaveLength(1);
+    });
+
+    it('are kept when the commit landed but reported a failure', async () => {
+        const w = writer();
+        addInline(w.edit());
+        fake.onCommit = (apply, writes) => {
+            apply();
+            if (writes.includes(`set:${PATH}`)) {
+                throw Object.assign(new Error('ack lost'), { code: 'permission-denied' });
+            }
+        };
+
+        const result = await compact(context());
+
+        expect(result.success).toBe(false);
+        expect(foldBlobs()).toEqual([fake.docs.get(PATH)!.snapshotStoragePath]);
+    });
+
+    it('are deleted when one of them cannot be uploaded', async () => {
+        const w = writer();
+        addInline(w.edit());
+        fake.onStorage = (op, path) => {
+            if (op === 'upload' && path.includes('/ds_v')) throw Object.assign(new Error('quota'), { code: 'storage/quota-exceeded' });
+        };
+
+        const result = await compact(context({ maxDeleteSetFieldBytes: 0 }));
+
+        expect(result.success).toBe(false);
+        expect(fake.log.some(l => l.startsWith('uploaded:'))).toBe(true);
+        expect(foldBlobs()).toEqual([]);
+        expect(fake.docs.has(LOCK)).toBe(false); // released
+    });
+});

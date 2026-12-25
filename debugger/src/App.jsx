@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { initializeApp, getApps, deleteApp } from 'firebase/app';
 import { getFirestore, doc, getDoc, collection, getDocs, connectFirestoreEmulator } from 'firebase/firestore';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from 'firebase/auth';
@@ -38,6 +38,8 @@ function App() {
 
   const [compactedDocData, setCompactedDocData] = useState(null);
   const [compactionError, setCompactionError] = useState(null);
+  // Bumped when the source data changes or a new compaction starts
+  const compactionRun = useRef(0);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -256,7 +258,8 @@ function App() {
 
     setCombinedDocData(extractYDocState(ydoc));
 
-    // Clear compaction when source data changes
+    // Clear compaction when source data changes, and drop one still running
+    compactionRun.current++;
     setCompactedDocData(null);
     setCompactionError(null);
   }, [baseDoc, history, updates, selectedUpdateIds, useBaseDoc]);
@@ -280,6 +283,7 @@ function App() {
   };
 
   const handleTestCompaction = async () => {
+    const run = ++compactionRun.current;
     try {
       setCompactionError(null);
       const compactedState = await computeCompactedState({
@@ -289,9 +293,11 @@ function App() {
         updates,
         selectedUpdateIds
       });
+      if (run !== compactionRun.current) return;
       setCompactedDocData(compactedState);
     } catch (err) {
       console.error("Compaction failed:", err);
+      if (run !== compactionRun.current) return;
       setCompactionError(err.message || 'Failed to compact updates');
       setCompactedDocData(null);
     }

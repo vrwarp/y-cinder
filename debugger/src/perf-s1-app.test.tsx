@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React from 'react';
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
-import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, cleanup, waitFor, act } from '@testing-library/react';
 import * as Y from 'yjs';
 
 const h = vi.hoisted(() => ({
@@ -53,6 +53,7 @@ vi.mock('./utils/yjs-utils', async (importOriginal) => {
 
 import App from './App';
 import { getBytes } from 'firebase/storage';
+import { computeCompactedState } from './utils/compaction-utils';
 import { extractYDocState } from './utils/yjs-utils';
 
 const update = (key: string) => {
@@ -112,5 +113,17 @@ describe('debugger App data loading', () => {
         await screen.findByText('ID: u19');
         expect(getBytes).toHaveBeenCalledTimes(20);
         expect(screen.queryByText(/Corrupted Documents/)).toBeNull();
+    });
+
+    it('drops a compaction result that finishes after the selection changed', async () => {
+        let finish!: (v: any) => void;
+        (computeCompactedState as any).mockImplementation(() => new Promise(r => { finish = r; }));
+        render(<App />);
+        await load();
+        await screen.findByText('ID: u1');
+        fireEvent.click(screen.getByRole('button', { name: 'Test Compaction' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Deselect All' }));
+        await act(async () => finish({ stale: true }));
+        expect(screen.queryByText('Mismatch')).toBeNull();
     });
 });

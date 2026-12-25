@@ -615,26 +615,29 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
         // memory peaks, and the uploads.
         updatesSnap = prefetchedHistory = historySnaps = null;
         updateDocs.length = historyDocs.length = 0;
-        let candidate: Uint8Array;
+        let candidate: Uint8Array | null;
         let stateVectorB64: string;
         let deleteSetUpdate: Uint8Array | null = null;
         let oversizedDeleteSet: Uint8Array | null = null;
         try {
-            const merged = await mergeUpdatesWithMetaAsync(allContent, { gc: ctx.gc !== false, snapshot: true });
-            candidate = merged.result;
-            stateVectorB64 = toBase64(merged.stateVector);
+            // Taken apart right away: a const of this block would stay in the
+            // frame, and keep the candidate alive, until the cycle ends.
+            let dsUpdate: Uint8Array;
+            let stateVector: Uint8Array;
+            ({ result: candidate, stateVector, dsUpdate } = await mergeUpdatesWithMetaAsync(allContent, { gc: ctx.gc !== false, snapshot: true }));
+            stateVectorB64 = toBase64(stateVector);
 
             // The structs-empty delete-set fingerprint is stored inline on
             // the main document: it lets clients that already cover the
             // snapshot's state vector skip downloading the blob while still
             // proving their deletions are on the server.
             if (deleteSetFitsInline({
-                deleteSetBytes: merged.dsUpdate.byteLength,
+                deleteSetBytes: dsUpdate.byteLength,
                 stateVectorB64Length: stateVectorB64.length,
                 maxFieldBytes: ctx.maxDeleteSetFieldBytes ?? DEFAULTS.MAX_DELETE_SET_FIELD_BYTES,
                 inlineLimit: DEFAULTS.INLINE_UPDATE_LIMIT,
             })) {
-                deleteSetUpdate = merged.dsUpdate;
+                deleteSetUpdate = dsUpdate;
             } else {
                 // Too large to inline beside the state vector (very old,
                 // deletion-heavy or many-client document). Offload to Cloud
@@ -642,7 +645,7 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
                 // every reconnecting client fails the push-guard coverage
                 // proof and writes a spurious O(delete-set) update document
                 // on every boot, forever.
-                oversizedDeleteSet = merged.dsUpdate;
+                oversizedDeleteSet = dsUpdate;
             }
         } catch (decodeErr) {
             throw new Error(
@@ -679,6 +682,7 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
         // the lock is held meanwhile, and a fold that outlives its lease
         // must start over. All of them settle before a failure is thrown,
         // so none is still on its way when the others are discarded.
+        const candidateBytes = candidate.byteLength;
         const snapshotUpload = uploadBlob(storage, storagePath, candidate)
             .then(() => { uncommittedBlobs.push(storagePath); });
 
@@ -697,12 +701,14 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
                 storagePath: foldTailPath(path, nextVersion, attemptId),
                 sources: tailSources,
                 baseStateVector: mainState.baseStateVector,
-                snapshotBytes: candidate.byteLength,
+                snapshotBytes: candidateBytes,
                 stateVectorB64Length: stateVectorB64.length,
                 inlineDeleteSetBytes: deleteSetUpdate?.byteLength ?? 0,
             })
             : null;
 
+        // Another O(document) buffer the commit does not need
+        candidate = null;
         await Promise.allSettled([snapshotUpload, deleteSetUpload, tailUpload]);
         const foldTail = await tailUpload;
         tailSources.length = 0;
@@ -722,7 +728,7 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
             verifiedHistoryRefs: mergedHistoryRefs,
             staleRefs,
             storagePath,
-            candidate,
+            candidateBytes,
             stateVectorB64,
             deleteSetUpdate,
             deleteSetStoragePath,
@@ -992,14 +998,14 @@ async function performCompactionTransaction(params: {
     verifiedHistoryRefs: DocumentReference[];
     staleRefs: DocumentReference[];
     storagePath: string;
-    candidate: Uint8Array;
+    candidateBytes: number;
     stateVectorB64: string;
     deleteSetUpdate: Uint8Array | null;
     deleteSetStoragePath: string | null;
     foldTail: FoldTail | null;
     expectedVersion: number;
 }): Promise<CommittedCompaction> {
-    const { db, path, uid, verifiedUpdateRefs, verifiedHistoryRefs, staleRefs, storagePath, candidate, stateVectorB64, deleteSetUpdate, deleteSetStoragePath, foldTail, expectedVersion } = params;
+    const { db, path, uid, verifiedUpdateRefs, verifiedHistoryRefs, staleRefs, storagePath, candidateBytes, stateVectorB64, deleteSetUpdate, deleteSetStoragePath, foldTail, expectedVersion } = params;
 
     return await runTransaction(db, async (transaction) => {
         const mainRef = doc(db, path);
@@ -1059,7 +1065,7 @@ async function performCompactionTransaction(params: {
             mainRef,
             uid,
             storagePath,
-            candidate,
+            candidateBytes,
             stateVectorB64,
             deleteSetUpdate,
             deleteSetStoragePath,
@@ -1256,7 +1262,7 @@ function compactToSnapshot(params: {
     mainRef: DocumentReference;
     uid: string;
     storagePath: string;
-    candidate: Uint8Array;
+    candidateBytes: number;
     stateVectorB64: string;
     deleteSetUpdate: Uint8Array | null;
     deleteSetStoragePath: string | null;
@@ -1265,9 +1271,9 @@ function compactToSnapshot(params: {
     updatesToProcess: { ref: DocumentReference }[];
     historyToMerge: { ref: DocumentReference }[];
 }): CompactionResult {
-    const { transaction, mainRef, uid, storagePath, candidate, stateVectorB64, deleteSetUpdate, deleteSetStoragePath, foldTail, currentVersion, updatesToProcess, historyToMerge } = params;
+    const { transaction, mainRef, uid, storagePath, candidateBytes, stateVectorB64, deleteSetUpdate, deleteSetStoragePath, foldTail, currentVersion, updatesToProcess, historyToMerge } = params;
 
-    console.log(`Compacted to Snapshot (Size: ${candidate.byteLength})`);
+    console.log(`Compacted to Snapshot (Size: ${candidateBytes})`);
 
     transaction.set(mainRef, {
         snapshotStoragePath: storagePath,

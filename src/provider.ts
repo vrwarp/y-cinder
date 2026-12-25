@@ -917,9 +917,9 @@ export class FireProvider extends ObservableV2<any> {
     super.destroy();
 
     // The application may keep referencing this provider: drop what only a
-    // running one needs. The cursor document carries a whole segment, and
-    // updates buffered behind the epoch fence are never saved.
-    this._lastHistoryDoc = null;
+    // running one needs. Updates buffered behind the epoch fence are never
+    // saved.
+    this._historyCursor = null;
     if (this._epochFenced) this._pendingUpdates = [];
 
     // Writes the deadline cut off stay in the SDK's queue. Stop waiting for

@@ -1477,13 +1477,25 @@ export class FireProvider extends ObservableV2<any> {
     return this._inflightSave;
   }
 
-  private async _executeSave(): Promise<void> {
-    // Take the buffered updates for this save operation
-    const batch = this._pendingUpdates;
+  /**
+   * Takes the buffered updates for a save, merged into one.
+   *
+   * Not inlined into _executeSave: an async function keeps its locals
+   * alive while it awaits, so the merged entries (a hydrated document
+   * among them) would stay in memory next to their merge until the server
+   * acknowledges the write, which offline takes until the connection
+   * returns.
+   */
+  private _takePendingUpdates(): Uint8Array {
+    const update = mergeBufferedUpdates(this._pendingUpdates);
     this._pendingUpdates = [];
     this._unmergedUpdates = 0;
     this._pendingSince = null;
-    const update = mergeBufferedUpdates(batch);
+    return update;
+  }
+
+  private async _executeSave(): Promise<void> {
+    const update = this._takePendingUpdates();
 
     // Lazy clock extraction: on large batches (long offline sessions) a
     // full Y.decodeUpdate here would materialize every struct on the main

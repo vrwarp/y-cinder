@@ -160,8 +160,9 @@ function structsOf(update: Uint8Array): number {
 
 /** Median over fresh peers (built outside the timer) of applying `update`. */
 function peerApplyMs(server: ServerState, update: Uint8Array): number {
-    const peers = Array.from({ length: TIMING_RUNS }, () => hydrate(server));
-    const times = peers.map((peer) => {
+    // One peer alive at a time: each is a fully hydrated copy of the aged doc
+    const times = Array.from({ length: TIMING_RUNS }, () => {
+        const peer = hydrate(server);
         const t0 = performance.now();
         Y.applyUpdate(peer, update);
         const t = performance.now() - t0;

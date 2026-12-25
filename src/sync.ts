@@ -1133,14 +1133,18 @@ export function createSnapshotListener(ctx: SyncContext, initialVersion: number 
                 console.warn("Failed to apply storage-backed delete-set fingerprint", e);
             }
         }
+        // Each check encodes and decodes the local state vector, which gains
+        // an entry per session ever: repeat it only when the doc may have changed
+        let covered = localCoversSnapshot(data, ydoc);
         // A client that missed only this fold (e.g. offline across it)
-        // lacks just its tail; the check below decides whether that sufficed.
-        if (!localCoversSnapshot(data, ydoc) && foldTailMayCatchUp(data, ydoc)) {
+        // lacks just its tail; the re-check decides whether that sufficed.
+        if (!covered && foldTailMayCatchUp(data, ydoc)) {
             const tailStopped = () => stopped || isDestroyed() || (ctx.getEpoch?.() ?? 0) !== snapEpoch;
             await applyFoldTail(storage, data, ydoc, tailStopped);
             if (tailStopped()) return;
+            covered = localCoversSnapshot(data, ydoc);
         }
-        if (localCoversSnapshot(data, ydoc)) {
+        if (covered) {
             if (typeof data.version === 'number') {
                 lastProcessedVersion = data.version;
             }

@@ -109,6 +109,13 @@ const providerDocs = new WeakMap<object, Y.Doc>();
 const waitingDocs = new WeakMap<object, Set<Y.Doc>>();
 
 /**
+ * Destroys of removed subdocs' providers that have not settled yet, by the
+ * map each provider was removed from. Every one may still be flushing its
+ * subdoc's last edits, so destroyAllSubdocs waits for them too.
+ */
+const pendingDestroys = new WeakMap<SubProviderMap, Set<Promise<void>>>();
+
+/**
  * Handles subdocument events (added, removed, loaded).
  * 
  * This function manages the lifecycle of subdocument providers:
@@ -152,9 +159,14 @@ export function handleSubdocs(
         }
         const provider = subProviders.get(guid);
         if (provider && providerDocs.get(provider) === subdoc) {
-            Promise.resolve(provider.destroy()).catch((err: unknown) => {
+            const pending = pendingDestroys.get(subProviders) ?? new Set<Promise<void>>();
+            pendingDestroys.set(subProviders, pending);
+            const destroyed: Promise<void> = Promise.resolve(provider.destroy()).catch((err: unknown) => {
                 console.error(`Failed to destroy subdoc provider ${guid}:`, err);
+            }).then(() => {
+                pending.delete(destroyed);
             });
+            pending.add(destroyed);
             subProviders.delete(guid);
 
             // Hand the guid to an instance that waited for it, unless that
@@ -276,7 +288,11 @@ export function startSubdocProvider(
 }
 
 /**
- * Destroys all subdocument providers.
+ * Destroys all subdocument providers, and waits for those of subdocs
+ * removed earlier that are still being destroyed: destroying the parent
+ * document removes every subdoc first, so a caller that destroys the
+ * document and then awaits its provider would otherwise return (and a
+ * serverless function exit) before any subdoc's final flush.
  * 
  * P0.6 FIX: Uses Promise.allSettled instead of Promise.all to ensure
  * all subdocs are destroyed even if one fails. Logs individual failures.
@@ -301,8 +317,12 @@ export async function destroyAllSubdocs(subProviders: SubProviderMap): Promise<v
         }
     );
 
+    // Already started, each with its own flush deadline (they never reject)
+    const earlier = Array.from(pendingDestroys.get(subProviders) ?? []);
+
     // P0.6 FIX: Use allSettled to ensure all subdocs attempt destruction
     const results = await Promise.allSettled(destroyPromises);
+    await Promise.all(earlier);
 
     // Log any failures (but don't throw - we want cleanup to continue)
     const failures = results.filter(r => r.status === 'rejected');

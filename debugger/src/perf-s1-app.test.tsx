@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import React from 'react';
+import React, { Profiler } from 'react';
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, fireEvent, cleanup, waitFor, act } from '@testing-library/react';
 import * as Y from 'yjs';
@@ -125,5 +125,17 @@ describe('debugger App data loading', () => {
         fireEvent.click(screen.getByRole('button', { name: 'Deselect All' }));
         await act(async () => finish({ stale: true }));
         expect(screen.queryByText('Mismatch')).toBeNull();
+    });
+
+    it('renders once per selection change', async () => {
+        let commits = 0;
+        render(<Profiler id="app" onRender={() => { commits++; }}><App /></Profiler>);
+        await load();
+        await screen.findByText('ID: u1');
+        commits = 0;
+        await act(async () => {
+            fireEvent.click(screen.getByRole('button', { name: 'Deselect All' }));
+        });
+        expect(commits).toBe(1);
     });
 });

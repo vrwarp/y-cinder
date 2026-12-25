@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { initializeApp, getApps, deleteApp } from 'firebase/app';
 import { getFirestore, doc, getDoc, collection, getDocs, connectFirestoreEmulator } from 'firebase/firestore';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from 'firebase/auth';
@@ -31,14 +31,13 @@ function App() {
   const [baseDoc, setBaseDoc] = useState(null);
   const [updates, setUpdates] = useState([]);
   const [history, setHistory] = useState([]);
-  const [combinedDocData, setCombinedDocData] = useState(null);
   const [selectedUpdateIds, setSelectedUpdateIds] = useState(new Set());
   const [useBaseDoc, setUseBaseDoc] = useState(true);
   const [corruptedIds, setCorruptedIds] = useState(new Map()); // id -> error message
 
-  const [compactedDocData, setCompactedDocData] = useState(null);
-  const [compactionError, setCompactionError] = useState(null);
-  // Bumped when the source data changes or a new compaction starts
+  // Result of the last compaction test, tagged with the combined state it ran on
+  const [compaction, setCompaction] = useState({ source: null, data: null, error: null });
+  // Bumped when a new compaction starts
   const compactionRun = useRef(0);
 
   const [loading, setLoading] = useState(false);
@@ -230,10 +229,11 @@ function App() {
     }
   };
 
-  useEffect(() => {
+  // Derived during render: going through state would render the whole page
+  // twice per change, first with the previous combined result
+  const combinedDocData = useMemo(() => {
     if (!baseDoc && history.length === 0 && updates.length === 0) {
-      setCombinedDocData(null);
-      return;
+      return null;
     }
 
     const ydoc = new Y.Doc();
@@ -256,13 +256,13 @@ function App() {
       }
     });
 
-    setCombinedDocData(extractYDocState(ydoc));
-
-    // Clear compaction when source data changes, and drop one still running
-    compactionRun.current++;
-    setCompactedDocData(null);
-    setCompactionError(null);
+    return extractYDocState(ydoc);
   }, [baseDoc, history, updates, selectedUpdateIds, useBaseDoc]);
+
+  // A result for other source data is not shown, so nothing needs clearing
+  const current = compaction.source === combinedDocData ? compaction : null;
+  const compactedDocData = current?.data ?? null;
+  const compactionError = current?.error ?? null;
 
   const toggleUpdateSelection = (id) => {
     const newSet = new Set(selectedUpdateIds);
@@ -284,8 +284,9 @@ function App() {
 
   const handleTestCompaction = async () => {
     const run = ++compactionRun.current;
+    const source = combinedDocData;
     try {
-      setCompactionError(null);
+      setCompaction(c => ({ ...c, error: null }));
       const compactedState = await computeCompactedState({
         useBaseDoc,
         baseDoc,
@@ -294,12 +295,11 @@ function App() {
         selectedUpdateIds
       });
       if (run !== compactionRun.current) return;
-      setCompactedDocData(compactedState);
+      setCompaction({ source, data: compactedState, error: null });
     } catch (err) {
       console.error("Compaction failed:", err);
       if (run !== compactionRun.current) return;
-      setCompactionError(err.message || 'Failed to compact updates');
-      setCompactedDocData(null);
+      setCompaction({ source, data: null, error: err.message || 'Failed to compact updates' });
     }
   };
 

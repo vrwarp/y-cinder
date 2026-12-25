@@ -35,6 +35,7 @@ import {
 } from "./types";
 import { generateSessionId, calculateBackoff } from "./utils";
 import { extractClockEnds, aggregateClockEnds, updateEndsWithDeletions } from "./update-metadata";
+import { mergeBufferedUpdates } from "./update-buffer";
 import { performInitialSync, createUpdateListener, createSnapshotListener, createHistoryListener, historyCursor, HistoryCursor, SyncContext, SyncResult } from "./sync";
 import { isClientOfflineError, isLostAckCommit, largeUpdatePath } from "./sync-policy";
 import { compact as performTieredCompaction, CompactionContext, CompactionResult } from "./compaction";
@@ -1425,7 +1426,7 @@ export class FireProvider extends ObservableV2<any> {
     const batch = this._pendingUpdates;
     this._pendingUpdates = [];
     this._pendingSince = null;
-    const update = batch.length === 1 ? batch[0] : Y.mergeUpdates(batch);
+    const update = mergeBufferedUpdates(batch);
 
     // Lazy clock extraction: on large batches (long offline sessions) a
     // full Y.decodeUpdate here would materialize every struct on the main

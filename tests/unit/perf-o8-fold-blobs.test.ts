@@ -281,4 +281,29 @@ describe('Storage requests of a fold', () => {
         expect(result.success).toBe(false);
         expect(foldBlobs()).toEqual(before);
     });
+
+    it('deletes the replaced blobs together, without holding the lock', async () => {
+        const w = writer();
+        await foldTwice(w);
+        const replaced = foldBlobs();
+        const removing = () => fake.log.filter(l => l.startsWith('remove:'));
+        let atOnce = 0;
+        let lockHeld = true;
+        fake.onStorage = async (op) => {
+            if (op !== 'remove') return;
+            await settle(() => removing().length === 3 && !fake.docs.has(LOCK));
+            atOnce ||= removing().length;
+            lockHeld &&= fake.docs.has(LOCK);
+        };
+
+        const result = await compact(context({ maxDeleteSetFieldBytes: 0 }));
+
+        expect(result).toMatchObject({ success: true, type: 'snapshot' });
+        expect(atOnce).toBe(3);
+        expect(lockHeld).toBe(false);
+        // They are gone once compact() resolves, and only after the commit.
+        expect(foldBlobs().filter(p => replaced.includes(p))).toEqual([]);
+        const commit = fake.log.findIndex(l => l.startsWith('commit:') && l.includes(`set:${PATH},`));
+        expect(fake.log.findIndex(l => l.startsWith('remove:'))).toBeGreaterThan(commit);
+    });
 });

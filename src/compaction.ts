@@ -245,22 +245,38 @@ export async function compact(
         return { success: true, type: 'none', updatesCompacted: 0, historySegmentsMerged: 0 };
     }
 
+    const replacedBlobs: string[] = [];
     try {
-        return await runLockedCycle(ctx);
+        return await runLockedCycle(ctx, replacedBlobs);
     } catch (e: any) {
         // The failed cycle has returned, so its O(document) buffers are
         // free while the retry backs off and downloads its own.
         return await handleCompactionError(ctx, e, attempt);
     } finally {
-        await releaseLock({ db, path, uid });
+        // Nothing names the replaced blobs any more: deleting them needs no
+        // lock, so other clients do not wait for it.
+        await Promise.all([
+            releaseLock({ db, path, uid }),
+            ...replacedBlobs.map(async (oldPath) => {
+                try {
+                    await deleteObject(ref(storage, oldPath));
+                    console.log(`Garbage collected old blob: ${oldPath}`);
+                } catch (err) {
+                    console.warn(`Failed to garbage collect old blob ${oldPath} for ${path}`, err);
+                }
+            }),
+        ]);
     }
 }
 
 /**
  * One attempt at a compaction cycle, run while this client holds the lock.
  * Throws when the attempt fails; compact() then decides about a retry.
+ *
+ * @param replacedBlobs - Receives the blobs a committed fold replaced, for
+ *                        compact() to delete.
  */
-async function runLockedCycle(ctx: CompactionContext): Promise<CompactionResult> {
+async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): Promise<CompactionResult> {
     const { db, path, uid, compactionLimit, testHooks, storage } = ctx;
     const historyFoldThreshold = (ctx.historyFoldThreshold ?? DEFAULTS.HISTORY_FOLD_THRESHOLD) + (ctx.beforeSquash ? 1 : 0);
     // Blobs this cycle uploaded, until a committed main document names them.
@@ -640,14 +656,7 @@ async function runLockedCycle(ctx: CompactionContext): Promise<CompactionResult>
         // every writer of these fields bumps it, so they still describe what
         // we replaced.
         if (result.success && result.type === 'snapshot') {
-            for (const oldPath of blobsReplacedByFold(mainState, [storagePath, deleteSetStoragePath, foldTail?.storagePath ?? null])) {
-                try {
-                    await deleteObject(ref(storage, oldPath));
-                    console.log(`Garbage collected old blob: ${oldPath}`);
-                } catch (err) {
-                    console.warn(`Failed to garbage collect old blob ${oldPath} for ${path}`, err);
-                }
-            }
+            replacedBlobs.push(...blobsReplacedByFold(mainState, [storagePath, deleteSetStoragePath, foldTail?.storagePath ?? null]));
         }
 
         return result;

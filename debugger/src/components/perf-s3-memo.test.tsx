@@ -48,4 +48,23 @@ describe('DataCardItem re-rendering', () => {
         rerender(<DataCardItem data={data} renderData={renderData} theme={{ ...theme(), bg: 'rgb(1, 2, 3)' }} preStyle={preStyle()} />);
         expect(screen.getByText('b').style.background).toBe('rgb(1, 2, 3)');
     });
+
+    it('reads the blob again only when the card needs its bytes', () => {
+        const bytes = makeBytes();
+        const data = { id: 'u1', update: bytes };
+        URL.createObjectURL = vi.fn(() => 'blob:x');
+        URL.revokeObjectURL = vi.fn();
+        vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+        render(<DataCardItem data={data} renderData={() => 'raw'} theme={theme()} preStyle={preStyle()} />);
+        expect(bytes.toUint8Array).toHaveBeenCalledTimes(1);
+
+        fireEvent.click(screen.getByRole('button', { name: /Show Raw JSON/i }));
+        expect(bytes.toUint8Array).toHaveBeenCalledTimes(1);
+
+        fireEvent.click(screen.getByRole('button', { name: /Download Binary/i }));
+        expect(bytes.toUint8Array).toHaveBeenCalledTimes(2);
+        const file = (URL.createObjectURL as any).mock.calls[0][0] as Blob;
+        expect(file.size).toBe(Number(screen.getByText(/bytes\)/).textContent!.match(/\((\d+) bytes/)![1]));
+        vi.restoreAllMocks();
+    });
 });

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import * as Y from 'yjs';
 import { getUint8Array, sanitizeYjsTypes } from '../utils/yjs-utils';
 import { PendingStructsBanner } from './PendingStructsBanner';
@@ -29,16 +29,19 @@ const DataCardItemView = ({ data, renderData, theme, preStyle }: any) => {
     const clientIDs = data.clientIDs ? data.clientIDs.join(', ') : '';
     const clientClocks = data.clientClocks ? data.clientClocks.join(', ') : '';
 
-    let yjsBytes = 0;
-    let structCount = 0;
-    const uint8Arr = getUint8Array(data.update || data.segment || data.content);
-    if (uint8Arr) {
-        yjsBytes = uint8Arr.length;
-        try {
-            const decoded = Y.decodeUpdate(uint8Arr);
-            structCount = decoded.structs.length;
-        } catch (e) { }
-    }
+    // Only the two numbers are kept: getUint8Array may return a copy of the
+    // blob, which the click handlers below would otherwise hold on to.
+    const blob = data.update || data.segment || data.content;
+    const { hasBinary, yjsBytes, structCount } = useMemo(() => {
+        const bytes = getUint8Array(blob);
+        let count = 0;
+        if (bytes) {
+            try {
+                count = Y.decodeUpdate(bytes).structs.length;
+            } catch (e) { }
+        }
+        return { hasBinary: !!bytes, yjsBytes: bytes ? bytes.length : 0, structCount: count };
+    }, [blob]);
 
     const hasGridData = createdAt || clientIDs || yjsBytes > 0;
 
@@ -123,11 +126,11 @@ const DataCardItemView = ({ data, renderData, theme, preStyle }: any) => {
                     ⬇ Download JSON
                 </button>
 
-                {uint8Arr && (
+                {hasBinary && (
                     <button
                         onClick={() => {
-                            const blob = new Blob([uint8Arr], { type: 'application/octet-stream' });
-                            const url = URL.createObjectURL(blob);
+                            const file = new Blob([getUint8Array(blob)!], { type: 'application/octet-stream' });
+                            const url = URL.createObjectURL(file);
                             const a = document.createElement('a');
                             a.href = url;
                             a.download = `update_${data.id || 'data'}.bin`;

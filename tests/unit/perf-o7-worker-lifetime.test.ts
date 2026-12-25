@@ -188,3 +188,18 @@ describe('the worker script object URL', () => {
         expect(revoke).toHaveBeenCalledTimes(1);
     });
 });
+
+describe('gzip without the Compression Streams API', () => {
+    afterEach(() => {
+        vi.unstubAllGlobals();
+    });
+
+    it('is refused without starting the worker or copying the blob to it', async () => {
+        vi.stubGlobal('CompressionStream', undefined);
+        const mod = await loadModule();
+
+        await expect(mod.gzipBlobAsync(update())).rejects.toThrow('Compression Streams API unavailable');
+
+        expect(FakeWorker.instances).toHaveLength(0);
+    });
+});

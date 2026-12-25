@@ -11,6 +11,11 @@
  * @module gzip
  */
 
+/** Whether this environment (page and workers alike) can run gzipBlob. */
+export function isGzipAvailable(): boolean {
+    return typeof CompressionStream !== 'undefined' && typeof DecompressionStream !== 'undefined';
+}
+
 /**
  * gzip-compresses a blob for a Cloud Storage upload.
  *
@@ -27,7 +32,7 @@
  *         round-trip
  */
 export async function gzipBlob(blob: Uint8Array): Promise<Uint8Array> {
-    if (typeof CompressionStream === 'undefined' || typeof DecompressionStream === 'undefined') {
+    if (!isGzipAvailable()) {
         throw new Error('Compression Streams API unavailable');
     }
     const compressed = await pipe(blob, new CompressionStream('gzip'));

@@ -29,7 +29,7 @@
 
 import * as Y from 'yjs';
 import { mergeUpdatesCore, mergeUpdatesWithMeta, MergeOptions, MergeWithMetaResult } from './merge-core';
-import { gzipBlob } from './gzip';
+import { gzipBlob, isGzipAvailable } from './gzip';
 import { MERGE_WORKER_CODE } from './generated/merge-worker-blob';
 
 export type { MergeOptions, MergeWithMetaResult } from './merge-core';
@@ -340,7 +340,9 @@ export async function diffUpdateAsync(update: Uint8Array, stateVector: Uint8Arra
  * @throws When the blob must be uploaded raw instead
  */
 export async function gzipBlobAsync(blob: Uint8Array): Promise<Uint8Array> {
-    if (initWorker() && mergeWorker) {
+    // Without the API the worker could only refuse: don't start it or copy
+    // the blob to it for that (gzipBlob below rejects right away)
+    if (isGzipAvailable() && initWorker() && mergeWorker) {
         const response = await postToWorker(
             { updates: [blob], gc: false, meta: false, gzip: true },
             async () => ({ result: await gzipBlob(blob) })

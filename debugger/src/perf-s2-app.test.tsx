@@ -90,4 +90,16 @@ describe('debugger App', () => {
         fireEvent.click(screen.getByRole('button', { name: 'Test Compaction' }));
         await waitFor(() => expect(screen.getByText(/Matches Combined|Mismatch/).textContent).toBe('Matches Combined'));
     });
+
+    it('orders updates created within the same second by nanoseconds', async () => {
+        const at = (nanoseconds: number) => ({ seconds: 100, nanoseconds });
+        await load([
+            { id: 'early', data: { update: makeUpdate(1, 'a', 'x'), createdAt: at(1) } },
+            { id: 'late', data: { update: makeUpdate(2, 'a', 'y'), createdAt: at(2) } },
+        ]);
+        const order = () => screen.getAllByText(/^ID: /).map(e => e.textContent);
+        expect(order()).toEqual(['ID: late', 'ID: early']);
+        fireEvent.change(screen.getByRole('combobox'), { target: { value: 'asc' } });
+        expect(order()).toEqual(['ID: early', 'ID: late']);
+    });
 });

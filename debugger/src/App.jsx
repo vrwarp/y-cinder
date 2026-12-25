@@ -585,9 +585,9 @@ function App() {
                     return false;
                   })
                   .sort((a, b) => {
-                    const timeA = a.createdAt?.seconds || 0;
-                    const timeB = b.createdAt?.seconds || 0;
-                    return sortOrder === 'desc' ? timeB - timeA : timeA - timeB;
+                    const diff = (a.createdAt?.seconds || 0) - (b.createdAt?.seconds || 0)
+                      || (a.createdAt?.nanoseconds || 0) - (b.createdAt?.nanoseconds || 0);
+                    return sortOrder === 'desc' ? -diff : diff;
                   })
                   .map(u => (
                     <div key={u.id} style={{

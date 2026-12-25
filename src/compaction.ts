@@ -65,6 +65,7 @@ import {
     deleteField,
     limit,
     DocumentReference,
+    QuerySnapshot,
     Timestamp,
 } from "@firebase/firestore";
 import { ref, deleteObject, getBytes, FirebaseStorage } from "@firebase/storage";
@@ -339,7 +340,7 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
             orderBy('createdAt', 'asc'),
             limit(updateLimit)
         );
-        const updatesSnap = await getDocs(updatesQ);
+        let updatesSnap: QuerySnapshot | null = await getDocs(updatesQ);
 
         // One row past the cap: it is never merged, it only reveals that
         // history extends beyond what this cycle can fold.
@@ -352,7 +353,7 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
         // fetches them; a delta cycle just counts the segments (STEP 3).
         // With no update documents there is nothing to delta: fetch them
         // now, which also detects a cycle with nothing to do.
-        const prefetchedHistory = updatesSnap.empty ? await getDocs(historyQ) : null;
+        let prefetchedHistory: QuerySnapshot | null = updatesSnap.empty ? await getDocs(historyQ) : null;
 
         // The number of history segments, for the decisions that need only
         // that: from the prefetched payloads when there are any, otherwise
@@ -375,7 +376,7 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
             return { success: true, type: 'none', updatesCompacted: 0, historySegmentsMerged: 0 };
         }
 
-        if (updatesSnap.empty && prefetchedHistory.empty) {
+        if (updatesSnap.empty && prefetchedHistory?.empty) {
             return { success: true, type: 'none', updatesCompacted: 0, historySegmentsMerged: 0 };
         }
         ctx.onWorkFound?.();
@@ -524,7 +525,7 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
         // A fold merges the segments themselves, so it needs their payloads.
         // With updates to merge the fold is certain, so its base downloads
         // meanwhile; without any, the segments decide whether one is due.
-        const [historySnaps] = await Promise.all([
+        let [historySnaps]: [QuerySnapshot | null, void | null] = await Promise.all([
             prefetchedHistory ?? getDocs(historyQ),
             updatesToProcess.length > 0 ? loadBase() : null,
         ]);
@@ -609,6 +610,11 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
         const mergedUpdateRefs = updatesToFold.map(u => u.ref);
         const mergedHistoryRefs = historyToMerge.map(h => h.ref);
         const publishTail = baseSnapshot !== null && mainState.baseStateVector !== null;
+        // The query results hold every payload once more (the SDK keeps a
+        // Bytes field as a binary string): drop them before the merge, where
+        // memory peaks, and the uploads.
+        updatesSnap = prefetchedHistory = historySnaps = null;
+        updateDocs.length = historyDocs.length = 0;
         let candidate: Uint8Array;
         let stateVectorB64: string;
         let deleteSetUpdate: Uint8Array | null = null;

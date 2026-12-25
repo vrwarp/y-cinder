@@ -406,7 +406,7 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
         // The Storage blob of every pointer document read above, by
         // document path: reclaimed once a committed transaction deletes
         // the pointer (see reclaimUpdateBlobs).
-        const updateBlobs = new Map<string, string>();
+        const updateBlobs = new Map<string, UpdateBlobSource>();
 
         // Use the data already returned by the queries. Update and
         // history documents are immutable (only ever created or deleted),
@@ -422,7 +422,7 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
             const plan = planUpdateDoc(data, currentEpoch);
             const blobPath = updateBlobPath(data);
             if (blobPath !== null) {
-                updateBlobs.set(uDoc.ref.path, blobPath);
+                updateBlobs.set(uDoc.ref.path, { blobPath, ownWrite: data.createdBy === uid });
             }
 
             if (plan.kind === 'stale') {
@@ -1124,21 +1124,33 @@ export async function reclaimUpdateBlobs(
     await deleteUpdateBlobs(ctx.storage, blobs);
 }
 
+/** The Storage blob of a pointer document compact() read. */
+interface UpdateBlobSource {
+    blobPath: string;
+    /** Whether this session wrote the pointer. */
+    ownWrite: boolean;
+}
+
 /**
  * The blobs of the pointer documents among `deletedRefs` (from compact's
  * updateBlobs), with the payload of each one among `merged`.
+ *
+ * Except for this session's own pointers: compact() only takes documents
+ * without pending writes, so their write has been acknowledged here and is
+ * never re-sent. Keeping the payload (1 MB or more, until the next cycle
+ * or destroy()) and re-reading the pointer would guard against nothing.
  */
 function blobsOf(
-    updateBlobs: Map<string, string>,
+    updateBlobs: Map<string, UpdateBlobSource>,
     deletedRefs: DocumentReference[],
     merged: { ref: DocumentReference; data: Uint8Array }[]
 ): UpdateBlobReclaim[] {
     const payloads = new Map(merged.map(u => [u.ref.path, u.data]));
     return deletedRefs.flatMap((docRef): UpdateBlobReclaim[] => {
-        const blobPath = updateBlobs.get(docRef.path);
-        if (blobPath === undefined) return [];
-        const payload = payloads.get(docRef.path);
-        return [payload === undefined ? { path: blobPath } : { path: blobPath, pointer: docRef, payload }];
+        const blob = updateBlobs.get(docRef.path);
+        if (blob === undefined) return [];
+        const payload = blob.ownWrite ? undefined : payloads.get(docRef.path);
+        return [payload === undefined ? { path: blob.blobPath } : { path: blob.blobPath, pointer: docRef, payload }];
     });
 }
 

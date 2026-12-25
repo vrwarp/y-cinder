@@ -41,13 +41,15 @@ vi.mock('@firebase/firestore', () => {
         doc: vi.fn((_db: unknown, ...parts: any[]) => ({ path: refPath(parts) })),
         query: vi.fn((ref: any, ...constraints: any[]) => Object.assign({}, ref, ...constraints)),
         orderBy: vi.fn(() => ({})),
-        startAfter: vi.fn((cursor: unknown) => ({ cursor })),
+        documentId: vi.fn(() => '__name__'),
+        startAfter: vi.fn((startTime: number, id: string) => ({ cursor: { startTime, id } })),
         serverTimestamp: vi.fn(() => ({})),
         addDoc: vi.fn(async () => ({ id: 'added' })),
         Bytes: { fromUint8Array: (bytes: Uint8Array) => ({ toUint8Array: () => bytes }) },
         onSnapshot: vi.fn((target: any, next: (s: any) => void) => {
             if (!target.path.endsWith('/history')) return () => undefined;
-            const from = target.cursor ? fake.segments.indexOf(target.cursor) + 1 : 0;
+            const from = target.cursor ? fake.segments.findIndex(d =>
+                d.id === target.cursor.id && d.get('startTime') === target.cursor.startTime) + 1 : 0;
             const docs = fake.segments.slice(from);
             fake.reads.push(docs.map(d => d.id));
             fake.live.add(next);
@@ -81,16 +83,20 @@ vi.mock('../../src/compaction', () => ({ compact: vi.fn() }));
 import { FireProvider } from '../../src/provider';
 import { compact as tieredCompaction } from '../../src/compaction';
 
+let clock = 0;
+
 /** A history segment holding one edit by a client of its own. */
 const segment = (key: string, hasPendingWrites = false) => {
     const writer = new Y.Doc();
     writer.getMap('data').set(key, true);
     const bytes = Y.encodeStateAsUpdate(writer);
     writer.destroy();
+    const data: any = { segment: { toUint8Array: () => bytes }, startTime: ++clock };
     return {
         id: key,
         metadata: { hasPendingWrites },
-        data: () => ({ segment: { toUint8Array: () => bytes } }),
+        data: () => data,
+        get: (field: string) => data[field],
     };
 };
 
@@ -149,6 +155,17 @@ describe('history listener cursor across compactions', () => {
 
         expect(fake.reads).toEqual([['a1'], ['a2'], [], ['a4']]);
         expect(Object.keys(ydoc.getMap('data').toJSON()).sort()).toEqual(['a1', 'a2', 'a3', 'a4']);
+    });
+
+    it('keeps only the position of the newest segment, not its payload', async () => {
+        const last = segment('before-launch');
+        fake.segments.push(last);
+        await start();
+        expect((provider as any)._historyCursor).toEqual({ startTime: last.get('startTime'), id: 'before-launch' });
+
+        const newer = segment('a1');
+        await cycle(newer);
+        expect((provider as any)._historyCursor).toEqual({ startTime: newer.get('startTime'), id: 'a1' });
     });
 
     it('starts after the newest segment when initial sync found none', async () => {

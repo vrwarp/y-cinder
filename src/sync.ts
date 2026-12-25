@@ -48,8 +48,10 @@ import {
     serverTimestamp,
     limit,
     startAfter,
+    documentId,
     QueryDocumentSnapshot,
     DocumentReference,
+    Timestamp,
 } from "@firebase/firestore";
 import { getBytes, ref, deleteObject, FirebaseStorage } from "@firebase/storage";
 import * as Y from "yjs";
@@ -1211,15 +1213,38 @@ export function createSnapshotListener(ctx: SyncContext, initialVersion: number 
 }
 
 /**
+ * A segment's position in the history order. Unlike the segment's document
+ * snapshot, keeping one does not keep the segment's payload (up to ~1 MB)
+ * in memory.
+ */
+export interface HistoryCursor {
+    startTime: Timestamp;
+    id: string;
+}
+
+/** The cursor of a committed history segment. */
+export function historyCursor(segment: QueryDocumentSnapshot): HistoryCursor {
+    return { startTime: segment.get('startTime'), id: segment.id };
+}
+
+/**
  * Creates a real-time listener for new history segments.
  * 
  * Uses the last known history document as a cursor to only fetch NEW segments.
  */
-export function createHistoryListener(ctx: SyncContext, startAfterDoc: QueryDocumentSnapshot | null): Unsubscribe {
+export function createHistoryListener(ctx: SyncContext, startAfterDoc: QueryDocumentSnapshot | HistoryCursor | null): Unsubscribe {
     const { db, path, doc: ydoc, onListenerError } = ctx;
 
     let q;
-    if (startAfterDoc) {
+    if (startAfterDoc && 'startTime' in startAfterDoc) {
+        // The same query as below: Firestore orders equal start times by id
+        q = query(
+            collection(db, path, FIRESTORE_PATHS.HISTORY),
+            orderBy('startTime', 'asc'),
+            orderBy(documentId(), 'asc'),
+            startAfter(startAfterDoc.startTime, startAfterDoc.id)
+        );
+    } else if (startAfterDoc) {
         q = query(
             collection(db, path, FIRESTORE_PATHS.HISTORY),
             orderBy('startTime', 'asc'),

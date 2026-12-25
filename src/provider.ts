@@ -18,7 +18,6 @@ import {
   persistentLocalCache,
   Firestore,
   Unsubscribe,
-  QueryDocumentSnapshot,
   collection,
   addDoc,
   Bytes,
@@ -36,7 +35,7 @@ import {
 } from "./types";
 import { generateSessionId, calculateBackoff } from "./utils";
 import { extractClockEnds, aggregateClockEnds, updateEndsWithDeletions } from "./update-metadata";
-import { performInitialSync, createUpdateListener, createSnapshotListener, createHistoryListener, SyncContext, SyncResult } from "./sync";
+import { performInitialSync, createUpdateListener, createSnapshotListener, createHistoryListener, historyCursor, HistoryCursor, SyncContext, SyncResult } from "./sync";
 import { isClientOfflineError, isLostAckCommit, largeUpdatePath } from "./sync-policy";
 import { compact as performTieredCompaction, CompactionContext, CompactionResult } from "./compaction";
 import { isPersistentCompactionFailure } from "./compaction-policy";
@@ -163,14 +162,14 @@ export class FireProvider extends ObservableV2<any> {
   // P1.9 FIX: Store history listener separately to pause during compaction
   private _unsubscribeHistory: Unsubscribe | null = null;
   /**
-   * The newest history segment this provider received: the last one
-   * initial sync read, then the last one its history listener delivered.
+   * Position of the newest history segment this provider received: the last
+   * one initial sync read, then the last one its history listener delivered.
    * The listener resumes after it, so a compaction does not re-read (and
    * re-bill) every segment written since initial sync. Segments are
    * created only under the compaction lock, so their server start times
    * follow commit order: none can appear behind this one later.
    */
-  private _lastHistoryDoc: QueryDocumentSnapshot | null = null;
+  private _historyCursor: HistoryCursor | null = null;
   /** The context the current listeners were attached with (set once synced) */
   private _listenerCtx: SyncContext | null = null;
 
@@ -506,7 +505,7 @@ export class FireProvider extends ObservableV2<any> {
         // We resume listening from the last known checkpoint.
         // If compaction created new segments, they will be picked up now.
         // If we are the ones who created them, we will assume them redundant (correct).
-        this._unsubscribeHistory = createHistoryListener(this._listenerCtx!, this._lastHistoryDoc);
+        this._unsubscribeHistory = createHistoryListener(this._listenerCtx!, this._historyCursor);
       }
     }
   }
@@ -925,7 +924,7 @@ export class FireProvider extends ObservableV2<any> {
       onLocalStateCaptured: () => {
         captured = { buffer: this._pendingUpdates, count: this._pendingUpdates.length };
       },
-      onHistoryDelivered: (newest) => { this._lastHistoryDoc = newest; },
+      onHistoryDelivered: (newest) => { this._historyCursor = historyCursor(newest); },
       localReady: this._localReady,
     };
 
@@ -991,8 +990,8 @@ export class FireProvider extends ObservableV2<any> {
 
       // Store history listener separately so it can be paused during compaction
       this._listenerCtx = syncCtx;
-      this._lastHistoryDoc = result.lastHistoryDoc;
-      this._unsubscribeHistory = createHistoryListener(syncCtx, result.lastHistoryDoc);
+      this._historyCursor = result.lastHistoryDoc && historyCursor(result.lastHistoryDoc);
+      this._unsubscribeHistory = createHistoryListener(syncCtx, this._historyCursor);
 
       this._listenersAttachedAt = Date.now();
 

@@ -35,7 +35,7 @@ import {
 } from "./types";
 import { generateSessionId, calculateBackoff } from "./utils";
 import { extractClockEnds, aggregateClockEnds, updateEndsWithDeletions } from "./update-metadata";
-import { mergeBufferedUpdates } from "./update-buffer";
+import { mergeBufferedUpdates, UPDATE_MERGE_GROUP } from "./update-buffer";
 import { performInitialSync, createUpdateListener, createSnapshotListener, createHistoryListener, historyCursor, HistoryCursor, SyncContext, SyncResult } from "./sync";
 import { isClientOfflineError, isLostAckCommit, largeUpdatePath } from "./sync-policy";
 import { compact as performTieredCompaction, CompactionContext, CompactionResult } from "./compaction";
@@ -172,6 +172,12 @@ export class FireProvider extends ObservableV2<any> {
    * update event would be quadratic across editing bursts.
    */
   private _pendingUpdates: Uint8Array[] = [];
+  /**
+   * How many updates handleUpdate added to the end of the buffer since it
+   * last merged some, or since initial sync captured the buffer: entries on
+   * both sides of a SyncCapture's count must never be merged together.
+   */
+  private _unmergedUpdates = 0;
 
   // Configuration
   private readonly maxUpdatesThreshold: number;
@@ -1023,6 +1029,7 @@ export class FireProvider extends ObservableV2<any> {
       // Everything buffered so far is in the doc the push is computed from
       onLocalStateCaptured: () => {
         captured = { buffer: this._pendingUpdates, count: this._pendingUpdates.length };
+        this._unmergedUpdates = 0;
       },
       onHistoryDelivered: (newest) => { this._historyCursor = historyCursor(newest); },
       localReady: this._localReady,
@@ -1265,15 +1272,38 @@ export class FireProvider extends ObservableV2<any> {
       return;
     }
 
-    // Buffer the update; merging happens once at save time
+    // Buffer the update; the buffer as a whole is merged once at save time
     if (this._pendingUpdates.length === 0) {
       this._pendingSince = Date.now();
     }
     this._pendingUpdates.push(update);
+    if (++this._unmergedUpdates >= UPDATE_MERGE_GROUP) {
+      this._mergeNewestUpdates();
+    }
 
     // Trigger debounced write
     this._scheduleSave();
   };
+
+  /**
+   * Replaces the last UPDATE_MERGE_GROUP buffered updates by their merge.
+   *
+   * No save can take the buffer while another is in flight, and offline
+   * that one stays unacknowledged for hours: kept one by one, every
+   * keystroke would cost an array and its backing store (some 200 bytes
+   * for a character) until the connection returns.
+   */
+  private _mergeNewestUpdates(): void {
+    this._unmergedUpdates = 0;
+    try {
+      const merged = mergeBufferedUpdates(this._pendingUpdates.slice(-UPDATE_MERGE_GROUP));
+      this._pendingUpdates.splice(-UPDATE_MERGE_GROUP, UPDATE_MERGE_GROUP, merged);
+    } catch (err) {
+      // Never throw into the Yjs transaction that emitted the update: it
+      // would leave the doc unusable. The entries just stay separate.
+      console.warn('Failed to merge buffered updates, keeping them separate', err);
+    }
+  }
 
   /**
    * Handles subdocument events.
@@ -1425,6 +1455,7 @@ export class FireProvider extends ObservableV2<any> {
     // Take the buffered updates for this save operation
     const batch = this._pendingUpdates;
     this._pendingUpdates = [];
+    this._unmergedUpdates = 0;
     this._pendingSince = null;
     const update = mergeBufferedUpdates(batch);
 

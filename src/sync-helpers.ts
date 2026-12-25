@@ -37,6 +37,12 @@ export interface PendingUpdate {
      * but the server may still reject it.
      */
     unacknowledged?: boolean;
+    /**
+     * The blob's delete-set, kept by buildServerCoverage from the decode it
+     * does anyway: the push guard needs nothing else of the blob (see
+     * collectServerBlobs).
+     */
+    deletions?: ReturnType<typeof Y.decodeUpdate>['ds'];
 }
 
 /**
@@ -78,12 +84,23 @@ export function blobOf(raw: Bytes | Uint8Array): Uint8Array {
  * a stateVector) are skipped — missing coverage can only cause a redundant
  * (idempotent) push, never data loss.
  *
+ * An item buildServerCoverage already decoded contributes only its
+ * deletions, as a structs-empty update (none at all without deletions):
+ * the push guard would otherwise materialize every struct of the pending
+ * tiers a second time just to read the delete-sets behind them.
+ *
  * @param items - Pending updates collected during initial sync
  * @returns Array of update/segment/content blobs
  */
 export function collectServerBlobs(items: PendingUpdate[]): Uint8Array[] {
     const blobs: Uint8Array[] = [];
     for (const item of items) {
+        if (item.deletions) {
+            if (item.deletions.clients.size > 0) {
+                blobs.push(encodeDeletionsOnly(item.deletions));
+            }
+            continue;
+        }
         const raw = item.type === 'snapshot' ? item.data.content
             : item.type === 'history' ? item.data.segment
                 : item.data.update;
@@ -92,6 +109,18 @@ export function collectServerBlobs(items: PendingUpdate[]): Uint8Array[] {
         }
     }
     return blobs;
+}
+
+/**
+ * Encodes a delete-set as a V1 update without structs: a zero struct count,
+ * then the delete-set exactly as Y.encodeSnapshot writes it ahead of the
+ * snapshot's state vector (empty here: a single zero byte).
+ */
+function encodeDeletionsOnly(ds: ReturnType<typeof Y.decodeUpdate>['ds']): Uint8Array {
+    const snapshot = Y.encodeSnapshot(Y.createSnapshot(ds, new Map()));
+    const update = new Uint8Array(snapshot.byteLength);
+    update.set(snapshot.subarray(0, snapshot.byteLength - 1), 1);
+    return update;
 }
 
 /**
@@ -403,7 +432,9 @@ export function buildServerCoverage(snapshotSVMap: Map<number, number>, items: P
         if (!raw) continue;
         let structs: ReturnType<typeof Y.decodeUpdate>['structs'];
         try {
-            structs = Y.decodeUpdate(blobOf(raw)).structs;
+            const decoded = Y.decodeUpdate(blobOf(raw));
+            structs = decoded.structs;
+            item.deletions = decoded.ds;
         } catch (e) {
             // A corrupted blob proves no coverage; worst case we push a
             // redundant (idempotent) diff.

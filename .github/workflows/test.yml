@@ -8,6 +8,12 @@ on:
     branches:
       - main
 
+# A new push to a pull request makes the running build of the old one useless.
+# Pushes to main are grouped by commit, so each is tested to the end.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest

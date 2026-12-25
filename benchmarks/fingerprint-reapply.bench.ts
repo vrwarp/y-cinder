@@ -158,6 +158,7 @@ import * as Y from 'yjs';
 import { Bytes } from '@firebase/firestore';
 import { toBase64 } from 'lib0/buffer';
 import { performInitialSync, createSnapshotListener, SyncContext } from '../src/sync';
+import { deleteSetContains } from '../src/update-metadata';
 import { createSim, runSession, clientIdForSession, docStructStats } from './versicle-workload';
 import { fmtBytes, fmtMs } from './helpers';
 
@@ -183,23 +184,6 @@ function dsRangeCount(ds: DeleteSet): number {
 /** Inline Firestore bytes as the SDK delivers them (decoded from base64). */
 function inlineBytes(u: Uint8Array): Bytes {
     return Bytes.fromBase64String(toBase64(u));
-}
-
-/**
- * Exact range containment: is every range of `sub` inside a range of `sup`?
- * Both are sorted and merged (as decoded / built from a struct store).
- */
-function dsContained(sub: DeleteSet, sup: DeleteSet): boolean {
-    for (const [client, items] of sub.clients) {
-        const local = sup.clients.get(client);
-        if (!local) return false;
-        let j = 0;
-        for (const { clock, len } of items) {
-            while (j < local.length && local[j].clock + local[j].len <= clock) j++;
-            if (j === local.length || local[j].clock > clock || local[j].clock + local[j].len < clock + len) return false;
-        }
-    }
-    return true;
 }
 
 function ctxFor(doc: Y.Doc): SyncContext {
@@ -364,7 +348,7 @@ describe('delete-set fingerprint re-applied on every start / fold delivery', () 
                 const t0 = performance.now();
                 const localDs = Y.createDeleteSetFromStructStore((synced as any).store);
                 const t1 = performance.now();
-                const contained = dsContained(Y.decodeUpdate(fingerprint).ds, localDs);
+                const contained = deleteSetContains(localDs, Y.decodeUpdate(fingerprint).ds);
                 const t2 = performance.now();
                 expect(contained).toBe(true);
                 if (r < 0) continue;

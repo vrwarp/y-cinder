@@ -295,6 +295,9 @@ export async function squashDocument(ctx: SquashContext): Promise<SquashResult> 
     let changedSinceClone = false;
     const onLiveUpdate = () => { changedSinceClone = true; };
 
+    // The uploaded snapshot, once it is certain that nothing will name it.
+    let abandonedSnapshot: string | null = null;
+
     try {
         const mainRef = doc(db, path);
         const verified = await readVerifiedServerState(ctx, mainRef);
@@ -325,10 +328,15 @@ export async function squashDocument(ctx: SquashContext): Promise<SquashResult> 
                 return { success: true as const, epoch: newEpoch };
             }
 
+            // A refusal is final: an earlier attempt whose commit is still
+            // in flight verified the lock or main document as it was
+            // before the change that refuses this one, so it cannot land.
             if (!stillHoldsLock(lockSnap.exists() ? lockSnap.data() : undefined, uid)) {
+                abandonedSnapshot = storagePath;
                 throw new Error("Lock lost or expired during squash - aborting.");
             }
             if (isSquashPreempted(readVersionEpoch(checkData), { version: currentVersion, epoch: currentEpoch })) {
+                abandonedSnapshot = storagePath;
                 throw new Error("Document changed during squash upload. Aborting.");
             }
 
@@ -386,9 +394,7 @@ export async function squashDocument(ctx: SquashContext): Promise<SquashResult> 
         // The transaction committed nothing (the live doc changed after the
         // clone), so nothing references the snapshot uploaded above.
         if (!result.success) {
-            try {
-                await deleteObject(ref(storage, storagePath));
-            } catch { /* orphaned blob is harmless */ }
+            abandonedSnapshot = storagePath;
         }
 
         // Best-effort cleanup of the previous epoch's blobs, and of those an
@@ -407,6 +413,11 @@ export async function squashDocument(ctx: SquashContext): Promise<SquashResult> 
         return { success: false, error: e instanceof Error ? e : new Error(String(e)) };
     } finally {
         ydoc.off('update', onLiveUpdate);
+        if (abandonedSnapshot !== null) {
+            try {
+                await deleteObject(ref(storage, abandonedSnapshot));
+            } catch { /* orphaned blob is harmless */ }
+        }
         await releaseLock({ db, path, uid });
     }
 }

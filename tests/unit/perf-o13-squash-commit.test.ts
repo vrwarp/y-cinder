@@ -68,4 +68,48 @@ describe('squashDocument commit outcomes', () => {
         expect([...server.blobs.keys()]).toEqual([server.docs.get(MAIN)!.snapshotStoragePath]);
         expect(server.docs.get(LOCK)!.owner).toBe('someone-else');
     });
+
+    const onSnapshotUpload = (action: () => void) => {
+        server.during = (call) => {
+            if (call.startsWith(`upload ${MAIN}/snapshot_e1_`)) action();
+        };
+    };
+
+    it('deletes its snapshot when the lock was lost during the upload', async () => {
+        onSnapshotUpload(() => server.docs.set(LOCK, { owner: 'someone-else', createdAt: Date.now() }));
+
+        const result = await squashDocument(squashContext(live));
+
+        expect(result.success).toBe(false);
+        expect(result.error?.message).toMatch(/Lock lost/);
+        expect([...server.blobs.keys()].sort()).toEqual(['snap-old', 'update-blob']);
+        expect(server.docs.get(MAIN)!.snapshotStoragePath).toBe('snap-old');
+    });
+
+    it('deletes its snapshot when another client committed first', async () => {
+        onSnapshotUpload(() => {
+            server.blobs.set('snap-fold', new Uint8Array([1]));
+            server.docs.set(MAIN, { ...server.docs.get(MAIN), version: 4, snapshotStoragePath: 'snap-fold' });
+        });
+
+        const result = await squashDocument(squashContext(live));
+
+        expect(result.success).toBe(false);
+        expect(result.error?.message).toMatch(/Document changed/);
+        expect([...server.blobs.keys()].sort()).toEqual(['snap-fold', 'snap-old', 'update-blob']);
+        expect(server.docs.get(MAIN)!.snapshotStoragePath).toBe('snap-fold');
+    });
+
+    it('keeps its snapshot when the commit may have landed', async () => {
+        // The commit lands, and nothing after it reaches the client
+        server.onCommitted = () => {
+            if (server.docs.get(MAIN)?.epoch !== 1) return;
+            throw Object.assign(new Error('gone'), { code: 'internal' });
+        };
+
+        const result = await squashDocument(squashContext(live));
+
+        expect(result.success).toBe(false);
+        expect(server.blobs.has(server.docs.get(MAIN)!.snapshotStoragePath)).toBe(true);
+    });
 });

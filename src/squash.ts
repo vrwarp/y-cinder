@@ -310,19 +310,24 @@ export async function squashDocument(ctx: SquashContext): Promise<SquashResult> 
         ydoc.on('update', onLiveUpdate);
         const { stateVectorB64, dsUpdate } = await uploadSquashedDoc(storage, storagePath, ydoc, newEpoch);
 
-        // Blobs of the pointer documents the committed attempt deleted
-        // (reset per attempt: the body re-runs on contention).
-        let deletedBlobs: string[] = [];
         const result = await runTransaction(db, async (transaction) => {
-            deletedBlobs = [];
             const lockRef = doc(db, path, FIRESTORE_PATHS.LOCK_COMPACTION);
             const lockSnap = await transaction.get(lockRef);
+            const mainCheck = await transaction.get(mainRef);
+            const checkData = mainCheck.exists() ? mainCheck.data() : undefined;
+
+            // The SDK re-runs this body when a commit's ack is lost, and
+            // the main document then already names this attempt's blob: the
+            // squash is done. Judged before the lock, which may have
+            // lapsed since. Reporting it as preempted would leak every
+            // blob the commit replaced (the cleanup below).
+            if (checkData?.snapshotStoragePath === storagePath) {
+                return { success: true as const, epoch: newEpoch };
+            }
+
             if (!stillHoldsLock(lockSnap.exists() ? lockSnap.data() : undefined, uid)) {
                 throw new Error("Lock lost or expired during squash - aborting.");
             }
-
-            const mainCheck = await transaction.get(mainRef);
-            const checkData = mainCheck.exists() ? mainCheck.data() : undefined;
             if (isSquashPreempted(readVersionEpoch(checkData), { version: currentVersion, epoch: currentEpoch })) {
                 throw new Error("Document changed during squash upload. Aborting.");
             }
@@ -364,7 +369,6 @@ export async function squashDocument(ctx: SquashContext): Promise<SquashResult> 
             for (const pendingRef of pendingRefs) {
                 transaction.delete(pendingRef);
             }
-            deletedBlobs = pendingBlobPaths;
 
             return { success: true as const, epoch: newEpoch };
         });
@@ -376,7 +380,7 @@ export async function squashDocument(ctx: SquashContext): Promise<SquashResult> 
         // the old epoch: listeners drop it, initial sync skips a missing
         // blob, and compaction deletes it unread.
         if (result.success) {
-            await reclaimUpdateBlobs(ctx, deletedBlobs.map(blobPath => ({ path: blobPath })));
+            await reclaimUpdateBlobs(ctx, pendingBlobPaths.map(blobPath => ({ path: blobPath })));
         }
 
         // The transaction committed nothing (the live doc changed after the

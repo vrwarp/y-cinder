@@ -157,6 +157,7 @@ function App() {
     setLoading(true);
     setError(null);
     const newCorrupted = new Map();
+    let offloaded = [];
     try {
       // Same order as the provider's initial sync: compaction moves data from
       // updates to history to the main document, so any other order can miss
@@ -167,7 +168,7 @@ function App() {
 
       // Offloaded payloads download alongside the remaining reads, a few at a
       // time: a backlog can hold thousands of them
-      const offloaded = storage ? updatesList.filter(u => u.updateStoragePath && !u.update) : [];
+      offloaded = storage ? updatesList.filter(u => u.updateStoragePath && !u.update) : [];
       const downloadNext = async () => {
         for (let u = offloaded.pop(); u; u = offloaded.pop()) {
           try {
@@ -232,6 +233,7 @@ function App() {
       setHistory(historyList);
       setCorruptedIds(newCorrupted);
     } catch (e) {
+      offloaded.length = 0; // nothing will show them: start no more downloads
       console.error(e);
       setError(e.message);
     } finally {

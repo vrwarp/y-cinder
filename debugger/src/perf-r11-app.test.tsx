@@ -8,6 +8,7 @@ import * as Y from 'yjs';
 
 const h = vi.hoisted(() => ({
     updates: [] as any[],
+    mainError: null as Error | null,
     compacted: [] as WeakRef<object>[],
 }));
 
@@ -21,7 +22,10 @@ vi.mock('firebase/firestore', () => ({
     connectFirestoreEmulator: () => {},
     doc: () => ({}),
     collection: (_db: unknown, path: string) => path,
-    getDoc: async () => ({ exists: () => false }),
+    getDoc: async () => {
+        if (h.mainError) throw h.mainError;
+        return { exists: () => false };
+    },
     getDocs: async (path: string) => ({
         docs: (path.endsWith('/updates') ? h.updates : []).map(u => ({ id: u.id, data: () => ({ ...u.data }) })),
     }),
@@ -49,6 +53,7 @@ vi.mock('./utils/compaction-utils', () => ({
 }));
 
 import App from './App';
+import { getBytes } from 'firebase/storage';
 
 const update = () => {
     const d = new Y.Doc();
@@ -71,6 +76,7 @@ configure({ asyncUtilTimeout: 15000 });
 describe('debugger App', { timeout: 30000 }, () => {
     beforeEach(() => {
         h.compacted = [];
+        h.mainError = null;
         h.updates = [{ id: 'u1', data: { update: update() } }];
     });
     afterEach(cleanup);
@@ -89,5 +95,19 @@ describe('debugger App', { timeout: 30000 }, () => {
         await new Promise(r => setTimeout(r, 0));
         gc();
         expect(h.compacted[0].deref()).toBeUndefined();
+    });
+
+    it('starts no more downloads after a load has failed', async () => {
+        h.updates = Array.from({ length: 20 }, (_, i) => ({ id: `u${i}`, data: { updateStoragePath: `p${i}` } }));
+        h.mainError = new Error('read failed');
+        const release: Array<() => void> = [];
+        vi.mocked(getBytes).mockImplementation(() => new Promise(resolve => {
+            release.push(() => resolve(new ArrayBuffer(0)));
+        }));
+        render(<App />);
+        await click('Load Document');
+        await screen.findByText('read failed');
+        await act(async () => release.forEach(r => r()));
+        expect(getBytes).toHaveBeenCalledTimes(8);
     });
 });

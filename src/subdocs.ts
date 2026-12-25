@@ -198,9 +198,13 @@ export function handleSubdocs(
         startSubdocProvider(subdoc, ctx, subProviders);
     });
 
-    // Handle loaded subdocs (explicit subdoc.load() calls)
+    // Handle loaded subdocs (explicit subdoc.load() calls). Yjs also lists
+    // a subdoc here when it is added with shouldLoad set: the loop above
+    // has tried that one, and a failure must not be reported twice.
     loaded.forEach(subdoc => {
-        startSubdocProvider(subdoc, ctx, subProviders);
+        if (!added.has(subdoc)) {
+            startSubdocProvider(subdoc, ctx, subProviders);
+        }
     });
 }
 

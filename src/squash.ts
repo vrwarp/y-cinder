@@ -483,7 +483,8 @@ async function readVerifiedServerState(
 
     // The squasher must hold everything the server holds — otherwise
     // the squashed doc would silently drop other clients' data.
-    const localSV = Y.decodeStateVector(Y.encodeStateVector(ydoc));
+    const encodedSV = Y.encodeStateVector(ydoc);
+    const localSV = Y.decodeStateVector(encodedSV);
 
     if (!stateVectorCovers(localSV, mainData?.stateVector)) {
         return skip('local-behind');
@@ -498,17 +499,30 @@ async function readVerifiedServerState(
     // State vectors do not move on deletion, so the squasher must also
     // have applied every deletion the server holds: the snapshot's
     // delete-set fingerprint (or, predating fingerprints, the snapshot
-    // itself) and each pending update/segment.
-    const deletionBlobs = await Promise.all([
-        mainData?.deleteSet || mainData?.deleteSetStoragePath
-            ? readBlob(storage, mainData.deleteSet, mainData.deleteSetStoragePath)
-            : readBlob(storage, mainData?.content, mainData?.snapshotStoragePath),
-        ...pendingDocs.map(data => readBlob(storage, data.update ?? data.segment, data.updateStoragePath)),
-    ]);
-    for (const blob of deletionBlobs) {
-        if (blob && !localCoversDeletions(ydoc, blob)) {
-            return skip('local-behind');
+    // itself) and each pending update/segment, except one flagged as
+    // deleting nothing (only an explicit false says so, see
+    // buildDeltaSegmentDoc). Each blob is checked, and dropped, as soon as
+    // it is there: an inline one before the next is copied out of its
+    // document, a stored one without waiting for the slowest download.
+    const coversDeletionsOf = async (inline: unknown, storagePath: unknown): Promise<boolean> => {
+        if (inline) {
+            return localCoversDeletions(ydoc, (inline as Bytes).toUint8Array(), encodedSV);
         }
+        if (typeof storagePath === 'string') {
+            return localCoversDeletions(ydoc, new Uint8Array(await getBytes(ref(storage, storagePath))), encodedSV);
+        }
+        return true;
+    };
+    const covered = await Promise.all([
+        mainData?.deleteSet || mainData?.deleteSetStoragePath
+            ? coversDeletionsOf(mainData.deleteSet, mainData.deleteSetStoragePath)
+            : coversDeletionsOf(mainData?.content, mainData?.snapshotStoragePath),
+        ...pendingDocs
+            .filter(data => data.hasDeletions !== false)
+            .map(data => coversDeletionsOf(data.update ?? data.segment, data.updateStoragePath)),
+    ]);
+    if (covered.includes(false)) {
+        return skip('local-behind');
     }
 
     return {
@@ -555,20 +569,4 @@ function encodeSquashedDoc(ydoc: Y.Doc, epoch: number): { candidate: Uint8Array;
     } finally {
         squashed.destroy();
     }
-}
-
-/**
- * Reads a blob a document stores either inline (Firestore Bytes) or in
- * Cloud Storage.
- *
- * @returns The bytes, or null when the document carries neither.
- */
-async function readBlob(storage: FirebaseStorage, inline: unknown, storagePath: unknown): Promise<Uint8Array | null> {
-    if (inline) {
-        return (inline as Bytes).toUint8Array();
-    }
-    if (typeof storagePath === 'string') {
-        return new Uint8Array(await getBytes(ref(storage, storagePath)));
-    }
-    return null;
 }

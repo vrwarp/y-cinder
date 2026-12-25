@@ -100,11 +100,22 @@ export function localCoversPendingDoc(
  * @param ydoc - The local document.
  * @param blob - A pending update/segment, or the snapshot's delete-set
  *               fingerprint (a structs-empty update).
+ * @param encodedSV - The document's encoded state vector, for a caller
+ *                    checking several blobs.
  * @returns true when every deletion of a locally held struct is applied.
  */
-export function localCoversDeletions(ydoc: Y.Doc, blob: Uint8Array): boolean {
+export function localCoversDeletions(
+    ydoc: Y.Doc,
+    blob: Uint8Array,
+    encodedSV: Uint8Array = Y.encodeStateVector(ydoc),
+): boolean {
     try {
-        const { ds } = Y.decodeUpdate(blob);
+        // Only the delete-set matters, which trails the structs. A diff
+        // carries it complete and drops the structs held locally while
+        // reading them one by one; decoding the blob itself materializes
+        // them all, some 25 times its size. Not worth it for a blob
+        // smaller than the vector the diff has to decode.
+        const { ds } = Y.decodeUpdate(blob.byteLength > encodedSV.byteLength ? Y.diffUpdate(blob, encodedSV) : blob);
 
         for (const [client, deletions] of ds.clients) {
             const structs = ydoc.store.clients.get(client);

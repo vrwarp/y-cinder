@@ -185,4 +185,21 @@ describe('initial sync downloads of storage-backed updates', () => {
         expect(server.started).toBeLessThanOrEqual(3 + mostAtOnce);
         expect(doc.getText('t').toString()).toBe('');
     });
+
+    it('stops downloading once the provider is destroyed', async () => {
+        const sync = performInitialSync(syncContext());
+        await settled();
+        const startedBefore = server.started;
+        destroyed = true;
+        await serveDownloads();
+        const result = await sync;
+
+        expect(result.success).toBe(false);
+        expect(result.error).toBeUndefined();
+        expect(server.started).toBe(startedBefore);
+        expect(startedBefore).toBeLessThan(TOTAL);
+        expect(server.log).not.toContain('history');
+        expect(server.log).not.toContain('push');
+        expect(doc.getText('t').toString()).toBe('');
+    });
 });

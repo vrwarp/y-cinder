@@ -260,14 +260,15 @@ const MAX_PARALLEL_DOWNLOADS = 6;
  *
  * @param storage - Firebase Storage instance.
  * @param items - The update items read so far.
+ * @param isDestroyed - No further download starts once this returns true.
  * @throws The first download error a later attempt may get past; no further
  *   download starts after it.
  */
-async function downloadUpdateBlobs(storage: FirebaseStorage, items: PendingUpdate[]): Promise<void> {
+async function downloadUpdateBlobs(storage: FirebaseStorage, items: PendingUpdate[], isDestroyed: () => boolean): Promise<void> {
     const queue = items.filter(({ data }) => data.updateStoragePath && !data.update);
     let next = 0;
     const downloadNext = async () => {
-        while (next < queue.length) {
+        while (next < queue.length && !isDestroyed()) {
             const { data } = queue[next++];
             try {
                 const buffer = await getBytes(ref(storage, data.updateStoragePath));
@@ -393,7 +394,8 @@ export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> 
 
         // Must finish before history is read: a compaction that reclaims a
         // blob meanwhile moved its content to the tiers read next.
-        await downloadUpdateBlobs(ctx.storage, pendingUpdates);
+        await downloadUpdateBlobs(ctx.storage, pendingUpdates, isDestroyed);
+        if (isDestroyed()) return { success: false, updatesApplied: 0, localUpdatesPushed: false, lastSyncedDoc: null, syncedUpdateCount: 0, lastHistoryDoc: null, snapshotVersion: null, epoch: 0 };
 
         // 2. Fetch History Segments (Tier 2) with pagination (P0.1 fix)
         let lastHistoryDoc: QueryDocumentSnapshot | null = null;

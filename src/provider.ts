@@ -833,8 +833,11 @@ export class FireProvider extends ObservableV2<any> {
     });
 
     try {
-      // Destroy all subdocument providers
-      await destroyAllSubdocs(this.subProviders);
+      // Destroy all subdocument providers. They flush alongside this
+      // provider rather than ahead of it: waiting for their acks first
+      // added a round trip per level, and offline this provider's edits
+      // reached the SDK's queue only at the deadline.
+      const subdocsDestroyed = destroyAllSubdocs(this.subProviders);
 
       // Wait out any in-flight save: updates that arrived while it was
       // running are sitting in _pendingUpdates and would otherwise be
@@ -862,6 +865,8 @@ export class FireProvider extends ObservableV2<any> {
           deadline,
         ]);
       }
+
+      await subdocsDestroyed;
     } finally {
       clearTimeout(deadlineTimerId);
     }

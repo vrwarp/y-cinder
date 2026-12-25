@@ -53,7 +53,7 @@ import {
     DocumentReference,
     Timestamp,
 } from "@firebase/firestore";
-import { getBytes, ref, deleteObject, FirebaseStorage } from "@firebase/storage";
+import { getBytes, getMetadata, ref, deleteObject, FirebaseStorage } from "@firebase/storage";
 import * as Y from "yjs";
 import {
     FIREBASE_ORIGINS,
@@ -65,6 +65,8 @@ import { extractClockEnds, aggregateClockEnds, updateEndsWithDeletions, isUpdate
 import {
     PendingUpdate,
     collectServerBlobs,
+    describeStoredUpdate,
+    heldStoredUpdate,
     foldTailMayCatchUp,
     localCoversSnapshot,
     processSnapshotMetadata,
@@ -267,19 +269,31 @@ const MAX_PARALLEL_DOWNLOADS = 6;
  * An update whose blob is gone keeps no payload: it cannot be applied, and
  * the steps that follow ignore it.
  *
+ * One whose structs the doc already holds is not downloaded, only checked
+ * to exist: a pointer without its blob must not count as server coverage,
+ * or no client would push the lost content again.
+ *
  * @param storage - Firebase Storage instance.
  * @param items - The update items read so far.
+ * @param ydoc - The local document.
  * @param isDestroyed - No further download starts once this returns true.
  * @throws The first download error a later attempt may get past; no further
  *   download starts after it.
  */
-async function downloadUpdateBlobs(storage: FirebaseStorage, items: PendingUpdate[], isDestroyed: () => boolean): Promise<void> {
+async function downloadUpdateBlobs(storage: FirebaseStorage, items: PendingUpdate[], ydoc: Y.Doc, isDestroyed: () => boolean): Promise<void> {
     const queue = items.filter(({ data }) => data.updateStoragePath && !data.update);
     let next = 0;
     const downloadNext = async () => {
         while (next < queue.length && !isDestroyed()) {
-            const { data } = queue[next++];
+            const item = queue[next++];
+            const { data } = item;
             try {
+                if (heldStoredUpdate(data, ydoc)) {
+                    await getMetadata(ref(storage, data.updateStoragePath));
+                    data.update = data.deleteSet;
+                    item.held = true;
+                    continue;
+                }
                 const buffer = await getBytes(ref(storage, data.updateStoragePath));
                 data.update = new Uint8Array(buffer);
             } catch (storageErr) {
@@ -425,7 +439,11 @@ async function pullServerState(ctx: SyncContext): Promise<SyncResult & { localDi
 
         // Must finish before history is read: a compaction that reclaims a
         // blob meanwhile moved its content to the tiers read next.
-        await downloadUpdateBlobs(ctx.storage, pendingUpdates, isDestroyed);
+        //
+        // Local persistence may be about to load what the blobs hold: when
+        // a pointer can tell, wait for it rather than download them again.
+        if (ctx.localReady && pendingUpdates.some(({ data }) => data.structRuns)) await ctx.localReady;
+        await downloadUpdateBlobs(ctx.storage, pendingUpdates, ydoc, isDestroyed);
         if (isDestroyed()) return { success: false, updatesApplied: 0, localUpdatesPushed: false, lastSyncedDoc: null, syncedUpdateCount: 0, lastHistoryDoc: null, snapshotVersion: null, epoch: 0 };
 
         // 2. Fetch History Segments (Tier 2) with pagination (P0.1 fix)
@@ -818,7 +836,8 @@ async function pushLocalDiff(ctx: SyncContext, localDiff: Uint8Array, serverEpoc
             createdBy: uid,
             ...epochTag,
             ...aggregateClockEnds(clockEnds),
-            ...deletionTag
+            ...deletionTag,
+            ...describeStoredUpdate(localDiff)
         };
         try {
             await addDoc(collection(db, path, FIRESTORE_PATHS.UPDATES), pkg);

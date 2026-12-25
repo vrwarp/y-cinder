@@ -18,7 +18,7 @@ vi.mock('@firebase/storage', async (importOriginal) => ({
 }));
 
 import { compact, reclaimUpdateBlobs } from '../../src/compaction';
-import { UpdateBlobReclaim } from '../../src/storage-blobs';
+import { endReclaimDeferral, UpdateBlobReclaim } from '../../src/storage-blobs';
 import { fakeFirestore, server } from './perf-o9-fake-server';
 
 const PATH = 'docs/reclaim';
@@ -77,6 +77,32 @@ describe('deferred update blobs', () => {
 
         await vi.advanceTimersByTimeAsync(DEADLINE_MS);
         expect(server.count('deleteBlob')).toBe(0);
+    });
+
+    it('leave no timer behind once the deferral ends (destroy)', async () => {
+        await reclaimUpdateBlobs(ctx, [merged('a')]);
+        await reclaimUpdateBlobs(ctx, [merged('b')]);
+        expect(vi.getTimerCount()).toBe(2);
+        await endReclaimDeferral(deferredUpdateBlobs);
+        expect(vi.getTimerCount()).toBe(0);
+        expect(deferredUpdateBlobs).toHaveLength(2); // the caller's to delete
+    });
+
+    it('are waited for when a deadline already started deleting them', async () => {
+        await reclaimUpdateBlobs(ctx, [merged('a')]);
+        server.docs.set(`${PATH}/updates/a`, { updateStoragePath: `${PATH}/large_updates/a.bin`, createdAt: 1 });
+        let finishUpload = () => {};
+        server.onUpload = () => new Promise<void>(resolve => { finishUpload = resolve; });
+        await vi.advanceTimersByTimeAsync(DEADLINE_MS);
+        await vi.waitFor(() => expect(server.count('upload')).toBe(1));
+        server.onUpload = null;
+
+        let ended = false;
+        const end = endReclaimDeferral(deferredUpdateBlobs).then(() => { ended = true; });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(ended).toBe(false);
+        finishUpload();
+        await end;
     });
 
     it('are given back to a re-sent pointer before the next cycle lists the updates', async () => {

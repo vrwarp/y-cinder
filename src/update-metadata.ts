@@ -22,6 +22,10 @@
  *   clientIDs: number[],    // All client IDs in the update
  *   clientClocks: number[], // Per-client clockEnd values (paired with clientIDs)
  *   hasDeletions?: true,    // The update deletes something (omitted when not)
+ *
+ *   // Storage-backed updates only (see describeStoredUpdate)
+ *   structRuns?: number[],  // Flat [client, from, to, ...] clock ranges
+ *   deleteSet?: Bytes,      // Its delete-set, as an update without structs
  * }
  * ```
  *

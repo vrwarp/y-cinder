@@ -98,7 +98,7 @@ import { DEFAULTS, FIRESTORE_PATHS, TestHooks } from "./types";
 import { wait, calculateBackoff, generateSessionId, writeStateVector } from "./utils";
 import { acquireLock, releaseLock } from "./locking";
 import { mergeUpdatesWithMetaAsync } from "./merge-utils";
-import { uploadBlob, deleteUpdateBlobs, UpdateBlobReclaim } from "./storage-blobs";
+import { uploadBlob, deleteUpdateBlobs, overdueReclaims, reclaimTimers, UpdateBlobReclaim } from "./storage-blobs";
 import { updateHasDeletions } from "./update-metadata";
 import { isPermanentDownloadError } from "./sync-policy";
 
@@ -1112,12 +1112,6 @@ async function deleteStaleEpochDocs(
 const MAX_RECLAIM_DEFERRAL_MS = 2 * 60_000;
 
 /**
- * Reclaims started by that deadline and still running, by deferral list.
- * The next cycle awaits them for the reason it awaits its own.
- */
-const overdueReclaims = new WeakMap<UpdateBlobReclaim[], Promise<void>>();
-
-/**
  * Reclaims the Storage blobs of the pointer documents a committed
  * transaction deleted (compaction here, squash in squash.ts). With its
  * pointer gone nothing reads a blob again; left alone, every oversized
@@ -1157,7 +1151,10 @@ export async function reclaimUpdateBlobs(
         // Holds paths only: a cycle (or destroy) that takes the entries
         // first frees their payloads with them.
         const paths = new Set(blobs.map(blob => blob.path));
+        const timers = reclaimTimers.get(deferred) ?? new Set();
+        reclaimTimers.set(deferred, timers);
         const timer = setTimeout(() => {
+            timers.delete(timer);
             const due = deferred.filter(blob => paths.has(blob.path));
             if (due.length === 0) return;
             deferred.splice(0, deferred.length, ...deferred.filter(blob => !paths.has(blob.path)));
@@ -1171,6 +1168,7 @@ export async function reclaimUpdateBlobs(
             });
             overdueReclaims.set(deferred, reclaim);
         }, MAX_RECLAIM_DEFERRAL_MS);
+        timers.add(timer);
         // Don't keep a Node.js process alive just for this timer
         (timer as any).unref?.();
         return;

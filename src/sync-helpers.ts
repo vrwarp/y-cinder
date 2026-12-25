@@ -43,6 +43,12 @@ export interface PendingUpdate {
      * collectServerBlobs).
      */
     deletions?: ReturnType<typeof Y.decodeUpdate>['ds'];
+    /**
+     * Marks a storage-backed update whose blob was not downloaded because
+     * the doc holds its structs: `data.update` is only its delete-set, and
+     * `data.structRuns` tells which clocks the server holds.
+     */
+    held?: boolean;
 }
 
 /**
@@ -121,6 +127,56 @@ function encodeDeletionsOnly(ds: ReturnType<typeof Y.decodeUpdate>['ds']): Uint8
     const update = new Uint8Array(snapshot.byteLength);
     update.set(snapshot.subarray(0, snapshot.byteLength - 1), 1);
     return update;
+}
+
+/** Most clock ranges, and delete-set bytes, a pointer describes its blob with. */
+const MAX_DESCRIBED_RUNS = 200;
+const MAX_DESCRIBED_DELETE_SET = 64 * 1024;
+
+/**
+ * Pointer fields that say what a storage-backed update holds, so a client
+ * that already has its structs need not download it at every initial sync
+ * until a compaction takes it (see heldStoredUpdate).
+ *
+ * `clientClocks` cannot do that: they give no range starts, which the push
+ * guard needs to tell what the server holds, and no deletions.
+ *
+ * @param update - The V1 update being offloaded
+ * @returns The fields, or none when the description would be too large
+ */
+export function describeStoredUpdate(update: Uint8Array): { structRuns?: number[]; deleteSet?: Bytes } {
+    try {
+        const structRuns: number[] = [];
+        const ds = decodeRunsAndDeletions(update, (client, from, to) => {
+            const last = structRuns.length - 3;
+            if (last >= 0 && structRuns[last] === client && structRuns[last + 2] === from) {
+                structRuns[last + 2] = to;
+            } else {
+                structRuns.push(client, from, to);
+            }
+        });
+        if (structRuns.length > MAX_DESCRIBED_RUNS * 3) return {};
+        const deleteSet = encodeDeletionsOnly(ds);
+        if (deleteSet.byteLength > MAX_DESCRIBED_DELETE_SET) return {};
+        return { structRuns, deleteSet: Bytes.fromUint8Array(deleteSet) };
+    } catch (e) {
+        console.warn("Failed to describe a storage-backed update", e);
+        return {};
+    }
+}
+
+/**
+ * Whether the local doc holds every struct of a storage-backed update, as
+ * its pointer describes it. The pointer's `deleteSet` then stands in for
+ * the blob: it is all the doc may lack.
+ */
+export function heldStoredUpdate(data: any, ydoc: Y.Doc): boolean {
+    const runs = data.structRuns;
+    if (!Array.isArray(runs) || !data.deleteSet) return false;
+    for (let i = 0; i < runs.length; i += 3) {
+        if (runs[i + 2] > Y.getState(ydoc.store, runs[i])) return false;
+    }
+    return true;
 }
 
 /**
@@ -431,6 +487,14 @@ export function contiguousSnapshotCoverage(content: Uint8Array, serverSVMap: Map
  */
 export function buildServerCoverage(snapshotSVMap: Map<number, number>, items: PendingUpdate[]): Map<number, number> {
     const ranges = new Map<number, [number, number][]>();
+    const addRange = (client: number, from: number, to: number) => {
+        const clientRanges = ranges.get(client);
+        if (clientRanges === undefined) {
+            ranges.set(client, [[from, to]]);
+        } else {
+            clientRanges.push([from, to]);
+        }
+    };
     for (const item of items) {
         // The fingerprint holds no structs; decoding it would only read
         // its O(delete-set) deletions.
@@ -440,14 +504,11 @@ export function buildServerCoverage(snapshotSVMap: Map<number, number>, items: P
                 : null;
         if (!raw) continue;
         try {
-            item.deletions = decodeRunsAndDeletions(blobOf(raw), (client, from, to) => {
-                const clientRanges = ranges.get(client);
-                if (clientRanges === undefined) {
-                    ranges.set(client, [[from, to]]);
-                } else {
-                    clientRanges.push([from, to]);
-                }
-            });
+            item.deletions = decodeRunsAndDeletions(blobOf(raw), addRange);
+            if (item.held) {
+                const runs: number[] = item.data.structRuns;
+                for (let i = 0; i < runs.length; i += 3) addRange(runs[i], runs[i + 1], runs[i + 2]);
+            }
         } catch (e) {
             // A corrupted blob proves no coverage; worst case we push a
             // redundant (idempotent) diff.

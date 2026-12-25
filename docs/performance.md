@@ -1157,7 +1157,8 @@ Saves, folds, squash and compaction retries release their inputs before
 waiting on the network. A destroyed provider is no longer held by a pending
 clock probe or unacknowledged save, and an epoch-fenced one stops buffering
 edits. `destroy()` also waits for blob reclaim and for the final flush of
-removed subdocuments, within its existing deadline.
+removed subdocuments, within its existing deadline, and cancels the
+two-minute reclaim timers, which used to hold the provider.
 
 **Network and Storage.** Storage-backed updates download in parallel, at
 most 6 at a time in initial sync and compaction and 4 in the update
@@ -1167,3 +1168,19 @@ commit, or a squash whose commit is refused, deletes what it uploaded, and
 one whose commit response was lost recognizes its own commit. Update-blob
 reclaim works on 8 blobs at a time, keeps entries for a later cycle when
 Storage is unreachable, and after a squash keeps only their paths.
+
+**Large updates a client already holds.** The pointer of a storage-backed
+update now also carries `structRuns` (flat `[client, from, to, ...]` clock
+ranges) and `deleteSet` (its delete-set as a structs-empty update). Until a
+compaction took the pointer, every initial sync of every client downloaded
+the blob again. A client whose doc holds those ranges now applies the
+delete-set and only checks that the blob exists; if it is gone, it proves
+no coverage and the content is pushed again, as before. Both fields are
+omitted above 200 ranges or 64 KB of delete-set, and pointers of earlier
+releases lack them: those are downloaded as before. Earlier releases ignore
+the fields.
+
+**Contention at the hard cap.** A client whose compaction found the lock
+taken, or nothing left to do, pauses its automatic trigger for 3 to 6
+seconds, also at `REALTIME_LIMIT`. The client that does compact keeps
+triggering on every delivery until the backlog is drained.

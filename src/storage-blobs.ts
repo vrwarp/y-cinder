@@ -109,6 +109,29 @@ export interface UpdateBlobReclaim {
     payload?: Uint8Array;
 }
 
+/**
+ * Reclaims an elapsed deferral started (see reclaimUpdateBlobs in
+ * compaction) and still running, by deferral list.
+ * The next cycle awaits them for the reason it awaits its own.
+ */
+export const overdueReclaims = new WeakMap<UpdateBlobReclaim[], Promise<void>>();
+
+/** Deadline timers still pending, by deferral list. */
+export const reclaimTimers = new WeakMap<UpdateBlobReclaim[], Set<ReturnType<typeof setTimeout>>>();
+
+/**
+ * Ends the deferral on destroy: a pending deadline would keep the provider
+ * and its document in memory until it fires. The caller deletes the blobs
+ * still listed itself.
+ *
+ * @returns Resolves once the reclaims a deadline already started are done.
+ */
+export async function endReclaimDeferral(deferred: UpdateBlobReclaim[]): Promise<void> {
+    reclaimTimers.get(deferred)?.forEach(clearTimeout);
+    reclaimTimers.delete(deferred);
+    await overdueReclaims.get(deferred);
+}
+
 /** How many blobs deleteUpdateBlobs works on at once. */
 const RECLAIM_CONCURRENCY = 8;
 

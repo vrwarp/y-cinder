@@ -165,8 +165,11 @@ export function isClientOfflineError(error: any): boolean {
  * every delivery would start another attempt that re-reads the whole
  * backlog and fails the same way.
  *
+ * So does the short pause after a cycle that compacted nothing: another
+ * client is compacting, and contending for its lock helps nobody.
+ *
  * @param params - Delivery size, threshold, clock, cooldown state, and
- * when the provider's failure backoff ends (0 when none is running).
+ * when the provider's backoff or pause ends (0 when none is running).
  * @returns true to trigger a compaction now.
  */
 export function shouldTriggerCompaction(params: {

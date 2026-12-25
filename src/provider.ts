@@ -35,6 +35,7 @@ import {
 } from "./types";
 import { generateSessionId, calculateBackoff } from "./utils";
 import { extractClockEnds, aggregateClockEnds, updateEndsWithDeletions } from "./update-metadata";
+import { describeStoredUpdate } from "./sync-helpers";
 import { mergeBufferedUpdates, UPDATE_MERGE_GROUP } from "./update-buffer";
 import { performInitialSync, createUpdateListener, createSnapshotListener, createHistoryListener, historyCursor, HistoryCursor, SyncContext, SyncResult } from "./sync";
 import { isClientOfflineError, isLostAckCommit, largeUpdatePath } from "./sync-policy";
@@ -42,7 +43,7 @@ import { compact as performTieredCompaction, CompactionContext, CompactionResult
 import { isPersistentCompactionFailure } from "./compaction-policy";
 import { squashDocument, readDocEpoch, SquashResult } from "./squash";
 import { sharedClockOffset } from "./locking";
-import { uploadBlob, restoreMissingBlob, deleteUpdateBlobs, UpdateBlobReclaim } from "./storage-blobs";
+import { uploadBlob, restoreMissingBlob, deleteUpdateBlobs, endReclaimDeferral, UpdateBlobReclaim } from "./storage-blobs";
 import {
   handleSubdocs as handleSubdocsEvent,
   destroyAllSubdocs,
@@ -159,6 +160,8 @@ export class FireProvider extends ObservableV2<any> {
    */
   private _compactionFailures = 0;
   private _compactionBackoffUntil = 0;
+  /** When the pause after a cycle that compacted nothing ends (see _recordCompactionResult) */
+  private _contendedUntil = 0;
   /**
    * Blobs of update pointers this provider's compactions or squash
    * deleted, reclaimed by its next compaction, or by destroy() when none
@@ -579,11 +582,20 @@ export class FireProvider extends ObservableV2<any> {
    * a version race or a transport error leaves the backoff as it was. A
    * counted failure is surfaced: the document's backlog now grows until
    * its cause is fixed, and nothing else would tell the application.
+   *
+   * A cycle that found nothing to do pauses the trigger briefly: another
+   * client holds the lock or has just drained the backlog. At the hard cap
+   * the trigger has no cooldown, so every online client would otherwise
+   * run a lock transaction per delivery while one of them compacts. The
+   * client that does compact is not paused and keeps draining.
    */
   private _recordCompactionResult(result: CompactionResult): void {
     if (result.success) {
       if (result.updatesCompacted > 0 || result.historySegmentsMerged > 0) {
         this._endCompactionBackoff();
+        this._contendedUntil = 0;
+      } else {
+        this._contendedUntil = Date.now() + DEFAULTS.COMPACTION_CONTENDED_PAUSE_MS * (1 + Math.random());
       }
       return;
     }
@@ -860,7 +872,10 @@ export class FireProvider extends ObservableV2<any> {
     // _deferredUpdateBlobs): best effort (deleteUpdateBlobs never rejects),
     // but awaited below, as nothing would ever delete them once a process
     // that ends after destroy() is gone.
-    const blobsReclaimed = deleteUpdateBlobs(this.storage, this._deferredUpdateBlobs.splice(0));
+    const blobsReclaimed = Promise.all([
+      endReclaimDeferral(this._deferredUpdateBlobs),
+      deleteUpdateBlobs(this.storage, this._deferredUpdateBlobs.splice(0)),
+    ]);
 
     // Bound the waits below. A Firestore write resolves only when the
     // server acknowledges it, which never happens while offline (the SDK
@@ -1021,7 +1036,7 @@ export class FireProvider extends ObservableV2<any> {
       uid: this.uid,
       maxUpdatesThreshold: this.maxUpdatesThreshold,
       onCompactionNeeded: () => this._compactOnTrigger(),
-      getCompactionBackoffUntil: () => this._compactionBackoffUntil,
+      getCompactionBackoffUntil: () => Math.max(this._compactionBackoffUntil, this._contendedUntil),
       onCompactionProgress: () => this._endCompactionBackoff(),
       // A re-sync the epoch fence overtook ends as on destroy: it would
       // download for a doc that never syncs again and push its old epoch
@@ -1552,6 +1567,7 @@ export class FireProvider extends ObservableV2<any> {
         try {
           await addDoc(collection(this.db, this.path, FIRESTORE_PATHS.UPDATES), {
             ...baseData,
+            ...describeStoredUpdate(update),
             updateStoragePath: storagePath,
           });
         } catch (pointerErr) {

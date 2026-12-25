@@ -60,7 +60,12 @@ export const extractYDocState = (doc: Y.Doc): any => {
         if (pending.update) {
         try {
             // Decode the pending update buffer to get actual structs
-            const pendingDecoded = Y.decodeUpdate((doc.store as any).pendingStructs.update);
+            // Yjs keeps the pending buffer V2-encoded, and the V1 decoder reads
+            // it as empty without throwing. V2 starts with a 0 feature flag,
+            // a non-empty V1 update with its client count.
+            const pendingDecoded = pending.update[0] === 0
+                ? Y.decodeUpdateV2(pending.update)
+                : Y.decodeUpdate(pending.update);
 
             pendingStructsCount = pendingDecoded.structs.length;
 

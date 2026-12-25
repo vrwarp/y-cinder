@@ -574,21 +574,25 @@ async function runLockedCycle(ctx: CompactionContext): Promise<CompactionResult>
         // version-derived name would let our late upload replace its blob.
         // The blob is gzipped in the merge worker (about 3x smaller); the
         // metadata above was derived from the raw candidate.
-        await uploadBlob(storage, storagePath, candidate);
-        uncommittedBlobs.push(storagePath);
+        //
+        // The blobs do not depend on each other, so they upload together:
+        // the lock is held meanwhile, and a fold that outlives its lease
+        // must start over. All of them settle before a failure is thrown,
+        // so none is still on its way when the others are discarded.
+        const snapshotUpload = uploadBlob(storage, storagePath, candidate)
+            .then(() => { uncommittedBlobs.push(storagePath); });
 
-        let deleteSetStoragePath: string | null = null;
-        if (oversizedDeleteSet) {
-            deleteSetStoragePath = foldDeleteSetPath(path, nextVersion, attemptId);
-            await uploadBlob(storage, deleteSetStoragePath, oversizedDeleteSet);
-            uncommittedBlobs.push(deleteSetStoragePath);
-        }
+        const deleteSetStoragePath = oversizedDeleteSet ? foldDeleteSetPath(path, nextVersion, attemptId) : null;
+        const deleteSetUpload = oversizedDeleteSet && deleteSetStoragePath
+            ? uploadBlob(storage, deleteSetStoragePath, oversizedDeleteSet)
+                .then(() => { uncommittedBlobs.push(deleteSetStoragePath); })
+            : null;
 
         // A client that held the replaced snapshot lacks only what this
         // fold merges on top of it. Publish that tail beside the snapshot
         // so such a client can catch up without downloading the snapshot.
-        const foldTail = baseSnapshot && mainState.baseStateVector
-            ? await publishFoldTail({
+        const tailUpload = baseSnapshot && mainState.baseStateVector
+            ? publishFoldTail({
                 storage,
                 storagePath: foldTailPath(path, nextVersion, attemptId),
                 sources: tailSources,
@@ -598,9 +602,14 @@ async function runLockedCycle(ctx: CompactionContext): Promise<CompactionResult>
                 inlineDeleteSetBytes: deleteSetUpdate?.byteLength ?? 0,
             })
             : null;
+
+        await Promise.allSettled([snapshotUpload, deleteSetUpload, tailUpload]);
+        const foldTail = await tailUpload;
         if (foldTail) {
             uncommittedBlobs.push(foldTail.storagePath);
         }
+        await snapshotUpload;
+        await deleteSetUpload;
 
         // === STEP 4: Transaction ===
         attemptedSnapshot = storagePath;

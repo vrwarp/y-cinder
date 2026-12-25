@@ -222,3 +222,63 @@ describe('blobs of a failed fold', () => {
         expect(fake.docs.has(LOCK)).toBe(false); // released
     });
 });
+
+/** Resolves once `ready()` holds, or gives up after a number of turns of the event loop. */
+async function settle(ready: () => boolean): Promise<void> {
+    for (let turn = 0; turn < 200 && !ready(); turn++) {
+        await new Promise(resolve => setTimeout(resolve, 0));
+    }
+}
+
+/** Runs a first fold, so that the next one replaces a base, a delete set and a tail. */
+async function foldTwice(w: ReturnType<typeof writer>, overrides: Partial<CompactionContext> = {}) {
+    for (let i = 0; i < 200; i++) w.edit();
+    addInline(Y.encodeStateAsUpdate(w.ydoc));
+    await compact(context({ maxDeleteSetFieldBytes: 0, ...overrides }));
+    addInline(w.edit());
+    await compact(context({ maxDeleteSetFieldBytes: 0, ...overrides }));
+    expect(foldBlobs()).toHaveLength(3); // snapshot, delete set, tail
+    addInline(w.edit());
+    fake.log.length = 0;
+}
+
+describe('Storage requests of a fold', () => {
+    it('uploads the snapshot, delete set and tail together', async () => {
+        const w = writer();
+        await foldTwice(w);
+        const started = () => fake.log.filter(l => l.startsWith('upload:'));
+        let startedBeforeAnyFinished = 0;
+        fake.onStorage = async (op) => {
+            if (op !== 'upload') return;
+            await settle(() => started().length === 3);
+            startedBeforeAnyFinished ||= started().length;
+        };
+
+        const result = await compact(context({ maxDeleteSetFieldBytes: 0 }));
+
+        expect(result).toMatchObject({ success: true, type: 'snapshot' });
+        expect(startedBeforeAnyFinished).toBe(3);
+        // Still in order: every blob is stored before the pointers commit.
+        const commit = fake.log.findIndex(l => l.startsWith('commit:') && l.includes(`set:${PATH},`));
+        expect(commit).toBeGreaterThan(-1);
+        expect(fake.log.slice(0, commit).filter(l => l.startsWith('uploaded:'))).toHaveLength(3);
+        const main = fake.docs.get(PATH)!;
+        expect(foldBlobs().sort()).toEqual([main.snapshotStoragePath, main.deleteSetStoragePath, main.foldTailStoragePath].sort());
+    });
+
+    it('waits for the other uploads before it discards them', async () => {
+        const w = writer();
+        await foldTwice(w);
+        const before = foldBlobs();
+        fake.onStorage = async (op, path) => {
+            if (op !== 'upload') return;
+            if (path.includes('/snapshot_v')) throw Object.assign(new Error('quota'), { code: 'storage/quota-exceeded' });
+            await new Promise(resolve => setTimeout(resolve, 5));
+        };
+
+        const result = await compact(context({ maxDeleteSetFieldBytes: 0 }));
+
+        expect(result.success).toBe(false);
+        expect(foldBlobs()).toEqual(before);
+    });
+});

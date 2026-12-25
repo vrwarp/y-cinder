@@ -395,6 +395,23 @@ export function planHistoryDoc(data: Record<string, any> | null | undefined, cur
 }
 
 /**
+ * The smallest a gc-free merge of `updates` can come out: the size of its
+ * largest input, whose structs the result all holds. Lets a caller skip a
+ * merge whose result would be too large to use.
+ *
+ * An input whose own structs still merge with each other could end up
+ * smaller. Clients merge an update before they write it, so that is rare,
+ * and it only costs the shortcut (a delta segment, a fold tail), never
+ * data.
+ *
+ * @param updates - The updates to merge.
+ * @returns The size of the largest one, or 0 for none.
+ */
+export function minMergedBytes(updates: Uint8Array[]): number {
+    return updates.reduce((largest, update) => Math.max(largest, update.byteLength), 0);
+}
+
+/**
  * Whether a merged delta segment is small enough to store inline on a
  * Firestore document.
  *

@@ -81,6 +81,7 @@ import {
     foldSnapshotPath,
     foldTailBaseClocks,
     foldTailPath,
+    minMergedBytes,
     nextSnapshotVersion,
     planHistoryDoc,
     planUpdateDoc,
@@ -811,6 +812,13 @@ async function tryDeltaCompaction(params: {
     epoch: number;
 }): Promise<CommittedCompaction | null> {
     const { db, path, uid, updatesToProcess, staleRefs, epoch } = params;
+    const updates = updatesToProcess.map(u => u.data);
+
+    // With an offloaded update pending no segment can fit: leave the
+    // backlog to the fold instead of merging it once more for nothing.
+    if (!deltaSegmentFitsInline(minMergedBytes(updates), 0, DEFAULTS.INLINE_UPDATE_LIMIT)) {
+        return null;
+    }
 
     // Merge + validate + derive the segment's state vector (clock ends per
     // client — what the sync layer's redundancy checks consume). gc is
@@ -818,7 +826,7 @@ async function tryDeltaCompaction(params: {
     // the base snapshot, so a GC rebuild would find missing dependencies
     // and fall back to the plain merge anyway — no point paying for the
     // attempt.
-    const merged = await mergeUpdatesWithMetaAsync(updatesToProcess.map(u => u.data), { gc: false });
+    const merged = await mergeUpdatesWithMetaAsync(updates, { gc: false });
 
     const segmentB64Sv = toBase64(merged.stateVector);
 
@@ -918,6 +926,12 @@ async function publishFoldTail(params: {
     if (sources.length === 0) {
         return null;
     }
+    const budget = { snapshotBytes, stateVectorB64Length, inlineDeleteSetBytes, inlineLimit: DEFAULTS.INLINE_UPDATE_LIMIT };
+    // Not even the smallest tail these sources can make would be published
+    // (the first folds, or a large import): skip the merge.
+    if (!shouldPublishFoldTail({ ...budget, tailBytes: minMergedBytes(sources), tailFieldsLength: storagePath.length })) {
+        return null;
+    }
     try {
         // gc off, as for a delta segment: the tail references structs that
         // live in the base. The merge also validates it and yields the
@@ -928,12 +942,9 @@ async function publishFoldTail(params: {
             Y.decodeStateVector(tail.stateVector),
         )));
         if (!shouldPublishFoldTail({
+            ...budget,
             tailBytes: tail.result.byteLength,
-            snapshotBytes,
             tailFieldsLength: baseClocks.length + storagePath.length,
-            stateVectorB64Length,
-            inlineDeleteSetBytes,
-            inlineLimit: DEFAULTS.INLINE_UPDATE_LIMIT,
         })) {
             return null;
         }

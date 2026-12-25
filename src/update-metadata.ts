@@ -371,8 +371,9 @@ export function extractClockEnds(update: Uint8Array): Map<number, number> {
  * Whether a Yjs update carries any deletions.
  *
  * Clock metadata cannot answer this: a deletion adds no struct, so it never
- * moves a state vector. Decodes the whole blob, so it is meant for small
- * structs-empty updates such as a merge's `dsUpdate`.
+ * moves a state vector. Walks the blob's structs but reads the delete-set
+ * only up to its first range, so it is cheap for structs-empty updates such
+ * as a merge's `dsUpdate`, whose delete-set may be large.
  *
  * @param update - The Yjs update blob to inspect
  * @returns true when the delete-set is non-empty, or when the blob fails to
@@ -380,7 +381,15 @@ export function extractClockEnds(update: Uint8Array): Map<number, number> {
  */
 export function updateHasDeletions(update: Uint8Array): boolean {
     try {
-        return Y.decodeUpdate(update).ds.clients.size > 0;
+        const decoder = decoding.createDecoder(update);
+        skipStructs(decoder);
+        const clients = decoding.readVarUint(decoder);
+        for (let i = 0; i < clients; i++) {
+            decoding.readVarUint(decoder); // client
+            // A client with ranges settles it, one without holds nothing
+            if (decoding.readVarUint(decoder) > 0) return true;
+        }
+        return false;
     } catch (e) {
         console.warn("Failed to read update delete-set:", e);
         return true;

@@ -364,6 +364,7 @@ export class FireProvider extends ObservableV2<any> {
 
     // Attach document event handlers
     this.doc.on('update', this.handleUpdate);
+    this.doc.on('afterTransactionCleanup', this.handleTransactionCleanup);
     this.doc.on('subdocs', this.handleSubdocs);
 
     // 'subdocs' fires only when a subdoc is integrated, so subdocs already
@@ -833,6 +834,7 @@ export class FireProvider extends ObservableV2<any> {
 
     // Remove document event handlers
     this.doc.off('update', this.handleUpdate);
+    this.doc.off('afterTransactionCleanup', this.handleTransactionCleanup);
     this.doc.off('subdocs', this.handleSubdocs);
 
     // CRITICAL FIX: Remove beforeunload handler
@@ -1261,6 +1263,22 @@ export class FireProvider extends ObservableV2<any> {
       if (!this._isDestroyed) this.sync();
     }, backoffMs);
   }
+
+  /**
+   * Keeps handleUpdate attached for local transactions only.
+   *
+   * While anything listens for 'update', Yjs encodes every transaction
+   * for it, right after emitting this event. handleUpdate would have each
+   * remote update, on a cold start the whole document, encoded a second
+   * time on the main thread only to drop it for its origin.
+   */
+  private handleTransactionCleanup = (transaction: Y.Transaction): void => {
+    if (isRemoteOrigin(transaction.origin)) {
+      this.doc.off('update', this.handleUpdate);
+    } else {
+      this.doc.on('update', this.handleUpdate);
+    }
+  };
 
   /**
    * Handles local document updates.

@@ -269,6 +269,9 @@ export async function compact(
     // reclaimUpdateBlobs). Awaited before the updates are listed, so a
     // pointer re-sent meanwhile has its blob back first (see
     // deleteUpdateBlobs).
+    if (ctx.deferredUpdateBlobs) {
+        await overdueReclaims.get(ctx.deferredUpdateBlobs);
+    }
     if (ctx.deferredUpdateBlobs?.length) {
         // What an unreachable Storage kept from being deleted waits for the
         // next cycle: forgotten here, it would stay in billed Storage for good
@@ -1090,6 +1093,15 @@ async function deleteStaleEpochDocs(
     });
 }
 
+/** Longest a deleted pointer's blob waits for this client's next cycle. */
+const MAX_RECLAIM_DEFERRAL_MS = 2 * 60_000;
+
+/**
+ * Reclaims started by that deadline and still running, by deferral list.
+ * The next cycle awaits them for the reason it awaits its own.
+ */
+const overdueReclaims = new WeakMap<UpdateBlobReclaim[], Promise<void>>();
+
 /**
  * Reclaims the Storage blobs of the pointer documents a committed
  * transaction deleted (compaction here, squash in squash.ts). With its
@@ -1114,13 +1126,33 @@ async function deleteStaleEpochDocs(
  * update on any failed download and report a false 'corrupted-document'.
  * Without a deferral list, or once the provider is destroyed (no next
  * cycle), they are deleted now (see deleteUpdateBlobs).
+ *
+ * The next cycle may be hours away, or never come: until then the merged
+ * payloads (over 1 MB each) stay in memory, and closing the tab orphans
+ * the blobs. After MAX_RECLAIM_DEFERRAL_MS they are deleted without it.
  */
 export async function reclaimUpdateBlobs(
     ctx: Pick<CompactionContext, 'storage' | 'isDestroyed' | 'deferredUpdateBlobs'>,
     blobs: UpdateBlobReclaim[]
 ): Promise<void> {
-    if (ctx.deferredUpdateBlobs && !ctx.isDestroyed()) {
-        ctx.deferredUpdateBlobs.push(...blobs);
+    const deferred = ctx.deferredUpdateBlobs;
+    if (deferred && !ctx.isDestroyed()) {
+        if (blobs.length === 0) return;
+        deferred.push(...blobs);
+        // Holds paths only: a cycle (or destroy) that takes the entries
+        // first frees their payloads with them.
+        const paths = new Set(blobs.map(blob => blob.path));
+        const timer = setTimeout(() => {
+            const due = deferred.filter(blob => paths.has(blob.path));
+            if (due.length === 0) return;
+            deferred.splice(0, deferred.length, ...deferred.filter(blob => !paths.has(blob.path)));
+            const reclaim = deleteUpdateBlobs(ctx.storage, due).finally(() => {
+                if (overdueReclaims.get(deferred) === reclaim) overdueReclaims.delete(deferred);
+            });
+            overdueReclaims.set(deferred, reclaim);
+        }, MAX_RECLAIM_DEFERRAL_MS);
+        // Don't keep a Node.js process alive just for this timer
+        (timer as any).unref?.();
         return;
     }
     await deleteUpdateBlobs(ctx.storage, blobs);

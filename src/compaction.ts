@@ -272,12 +272,11 @@ export async function compact(
     }
 
     const replacedBlobs: string[] = [];
+    let failure: unknown;
     try {
         return await runLockedCycle(ctx, replacedBlobs);
-    } catch (e: any) {
-        // The failed cycle has returned, so its O(document) buffers are
-        // free while the retry backs off and downloads its own.
-        return await handleCompactionError(ctx, e, attempt);
+    } catch (e) {
+        failure = e;
     } finally {
         // Nothing names the replaced blobs any more: deleting them needs no
         // lock, so other clients do not wait for it.
@@ -293,6 +292,11 @@ export async function compact(
             }),
         ]);
     }
+
+    // Retried once the lock is released (another client may take over
+    // during the backoff). The failed cycle has returned, so its O(document)
+    // buffers are free while the retry backs off and downloads its own.
+    return handleCompactionError(ctx, failure, attempt);
 }
 
 /**

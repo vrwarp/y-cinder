@@ -29,6 +29,8 @@ export const server = {
     onCommit: null as ((writes: Write[]) => CommitFault | Error | null) | null,
     /** Runs before each upload resolves. */
     onUpload: null as ((path: string) => void | Promise<void>) | null,
+    /** Sees each downloaded buffer. */
+    onDownload: null as ((path: string, buffer: ArrayBuffer) => void) | null,
     autoId: 0,
     reset(): void {
         this.docs.clear();
@@ -36,6 +38,7 @@ export const server = {
         this.calls.length = 0;
         this.onCommit = null;
         this.onUpload = null;
+        this.onDownload = null;
         this.autoId = 0;
     },
     /** Documents directly inside a collection. */
@@ -142,7 +145,9 @@ export const fakeStorage = {
         server.calls.push(`download ${ref.fullPath}`);
         const blob = server.blobs.get(ref.fullPath);
         if (!blob) throw firebaseError('storage/object-not-found');
-        return blob.slice().buffer;
+        const buffer = blob.slice().buffer;
+        server.onDownload?.(ref.fullPath, buffer);
+        return buffer;
     },
     deleteObject: async (ref: any) => {
         server.calls.push(`deleteBlob ${ref.fullPath}`);

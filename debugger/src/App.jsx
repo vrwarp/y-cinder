@@ -349,10 +349,16 @@ function App() {
     color: '#334155'
   };
 
-  let isMatch = null;
-  if (combinedDocData && compactedDocData) {
-    isMatch = JSON.stringify(combinedDocData) === JSON.stringify(compactedDocData);
-  }
+  // These scale with the document, so compute them only when the states change.
+  const isMatch = React.useMemo(() => (
+    combinedDocData && compactedDocData
+      ? JSON.stringify(combinedDocData) === JSON.stringify(compactedDocData)
+      : null
+  ), [combinedDocData, compactedDocData]);
+  const combinedJson = React.useMemo(
+    () => combinedDocData && JSON.stringify(combinedDocData, null, 2), [combinedDocData]);
+  const compactedJson = React.useMemo(
+    () => compactedDocData && JSON.stringify(compactedDocData, null, 2), [compactedDocData]);
 
   return (
     <div style={{ background: theme.bg, minHeight: '100vh', color: theme.text, fontFamily: 'system-ui, -apple-system, sans-serif' }}>
@@ -634,7 +640,7 @@ function App() {
               </div>
               <PendingStructsBanner pendingStructs={combinedDocData?.__pendingStructs} theme={theme} />
               <pre style={{ ...preStyle, background: '#fff', maxHeight: '400px', border: `1px solid ${theme.border}` }}>
-                {combinedDocData ? JSON.stringify(combinedDocData, null, 2) : 'No combined data (load a document first)'}
+                {combinedDocData ? combinedJson : 'No combined data (load a document first)'}
               </pre>
             </div>
 
@@ -666,7 +672,7 @@ function App() {
               </div>
               <PendingStructsBanner pendingStructs={compactedDocData?.__pendingStructs} theme={theme} />
               <pre style={{ ...preStyle, background: '#fff', maxHeight: '400px', border: `1px solid ${theme.border}` }}>
-                {compactedDocData ? JSON.stringify(compactedDocData, null, 2) : 'Click "Test Compaction" to compute'}
+                {compactedDocData ? compactedJson : 'Click "Test Compaction" to compute'}
               </pre>
             </div>
           </div>

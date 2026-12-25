@@ -14,6 +14,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 const { mockControls } = vi.hoisted(() => ({
     mockControls: {
         addDocDelayMs: 0,
+        delayedSaves: 0,
     }
 }));
 
@@ -23,6 +24,7 @@ vi.mock('@firebase/firestore', async (importOriginal: () => Promise<any>) => {
         ...actual,
         addDoc: async (collectionRef: any, data: any) => {
             if (mockControls.addDocDelayMs > 0 && collectionRef.path.includes('updates')) {
+                mockControls.delayedSaves++;
                 await new Promise(r => setTimeout(r, mockControls.addDocDelayMs));
             }
             return actual.addDoc(collectionRef, data);
@@ -35,6 +37,7 @@ import * as Y from 'yjs';
 import { setupEmulator } from '../utils/emulator';
 import { getDocs, collection, query } from '@firebase/firestore';
 import { getStableDate } from '../unit/prng';
+import { waitForConditionTruthy } from '../utils/wait';
 
 describe('Destroy during in-flight save', () => {
     let app: any;
@@ -59,14 +62,14 @@ describe('Destroy during in-flight save', () => {
         });
 
         // Let initial sync settle
-        await new Promise(r => setTimeout(r, 1500));
+        await waitForConditionTruthy(() => provider.synced, { timeout: 15000 });
 
         // First edit triggers a save; make that save slow
         mockControls.addDocDelayMs = 800;
         doc.getText('t').insert(0, 'FIRST');
 
         // Wait past the debounce so the save is in flight
-        await new Promise(r => setTimeout(r, 300));
+        await waitForConditionTruthy(() => mockControls.delayedSaves > 0, { interval: 10 });
 
         // Second edit lands in the pending buffer while the save is in flight
         doc.getText('t').insert(5, '-SECOND');

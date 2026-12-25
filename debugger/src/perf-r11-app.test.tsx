@@ -110,4 +110,14 @@ describe('debugger App', { timeout: 30000 }, () => {
         await act(async () => release.forEach(r => r()));
         expect(getBytes).toHaveBeenCalledTimes(8);
     });
+
+    it('leaves corrupted updates out of Select All', async () => {
+        h.updates.push({ id: 'bad', data: { update: new Uint8Array([9, 9, 9]) } });
+        await load();
+        await click('Deselect All');
+        await click('Select All');
+        const box = (name: RegExp) => screen.getByRole('checkbox', { name }) as HTMLInputElement;
+        expect(box(/ID: u1/).checked).toBe(true);
+        expect(box(/ID: bad/).checked).toBe(false);
+    });
 });

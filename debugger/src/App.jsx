@@ -290,12 +290,11 @@ function App() {
     setSelectedUpdateIds(newSet);
   };
 
+  // Corrupted updates cannot be selected: their checkboxes are disabled
+  const selectableIds = updates.filter(u => !corruptedIds.has(u.id)).map(u => u.id);
+  const allSelected = selectableIds.length > 0 && selectedUpdateIds.size === selectableIds.length;
   const toggleAllUpdates = () => {
-    if (selectedUpdateIds.size === updates.length) {
-      setSelectedUpdateIds(new Set());
-    } else {
-      setSelectedUpdateIds(new Set(updates.map(u => u.id)));
-    }
+    setSelectedUpdateIds(new Set(allSelected ? [] : selectableIds));
   };
 
   const handleTestCompaction = async () => {
@@ -586,7 +585,7 @@ function App() {
                   </h2>
                   {updates.length > 0 && (
                     <button onClick={toggleAllUpdates} style={{ background: 'transparent', border: `1px solid ${theme.border}`, padding: '4px 8px', borderRadius: '4px', fontSize: '12px', cursor: 'pointer' }}>
-                      {selectedUpdateIds.size === updates.length ? 'Deselect All' : 'Select All'}
+                      {allSelected ? 'Deselect All' : 'Select All'}
                     </button>
                   )}
                 </div>

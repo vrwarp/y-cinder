@@ -401,11 +401,11 @@ export async function squashDocument(ctx: SquashContext): Promise<SquashResult> 
         // older client's fold replaced without deleting them: this commit
         // replaced the record of them
         if (result.success) {
-            for (const blobPath of replacedBlobPaths) {
+            await Promise.all(replacedBlobPaths.map(async (blobPath) => {
                 try {
                     await deleteObject(ref(storage, blobPath));
                 } catch { /* orphaned blob is harmless */ }
-            }
+            }));
         }
 
         return result;

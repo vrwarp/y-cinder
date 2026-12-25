@@ -338,7 +338,29 @@ async function downloadUpdateBlobs(storage: FirebaseStorage, items: PendingUpdat
  * ```
  */
 export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> {
-    const { db, path, doc: ydoc, uid, isDestroyed } = ctx;
+    // Pulled in a call of its own: a push settles only on the server's ack,
+    // which a dropped connection withholds indefinitely, and a suspended
+    // async function keeps every local alive. The server blobs, O(document)
+    // of them, are released before the push starts waiting.
+    const { localDiff, ...result } = await pullServerState(ctx);
+    if (!localDiff) return result;
+    try {
+        await pushLocalDiff(ctx, localDiff, result.epoch);
+        return { ...result, localUpdatesPushed: true };
+    } catch (err) {
+        return failedSync(err);
+    }
+}
+
+/**
+ * Initial sync up to the push: reads the server's data, applies what the
+ * local doc lacks and computes what the server lacks.
+ *
+ * @param ctx - Sync context
+ * @returns The sync result, plus the diff left to push (if any)
+ */
+async function pullServerState(ctx: SyncContext): Promise<SyncResult & { localDiff?: Uint8Array }> {
+    const { db, path, doc: ydoc, isDestroyed } = ctx;
     const BATCH_SIZE = DEFAULTS.SYNC_BATCH_SIZE;
 
     try {
@@ -698,7 +720,6 @@ export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> 
         // one-character offline edit is written as an O(delete-set) update
         // that every peer integrates and the next segment inherits.
         const serverSV = writeStateVector(serverSVMap);
-        let localUpdatesPushed = false;
 
         // No await from here to the diff: the push covers exactly what the
         // doc holds now (see SyncContext.onLocalStateCaptured).
@@ -735,91 +756,106 @@ export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> 
             shouldPush = diffHasPayload(localDiff.byteLength);
         }
 
-        if (shouldPush && localDiff !== null) {
-            console.log("Pushing missing local updates to Firestore.");
-            const clockEnds = extractClockEnds(localDiff);
-            const epochTag = buildEpochTag(serverEpoch);
-            // Readers may already hold every struct (from a save that
-            // committed after the reads above); the flag keeps them from
-            // skipping its deletions as redundant.
-            const deletionTag = updateEndsWithDeletions(localDiff) ? { hasDeletions: true } : {};
-
-            if (diffNeedsStorage(localDiff.byteLength, DEFAULTS.INLINE_UPDATE_LIMIT)) {
-                // Storage-backed update: upload binary to Cloud Storage
-                const storagePath = largeUpdatePath(path, uid, Date.now(), generateSessionId());
-                const storageRef = ref(ctx.storage, storagePath);
-                await uploadBlob(ctx.storage, storagePath, localDiff);
-
-                // Write lightweight pointer document to updates collection
-                const pkg: any = {
-                    updateStoragePath: storagePath,
-                    createdAt: serverTimestamp(),
-                    createdBy: uid,
-                    ...epochTag,
-                    ...aggregateClockEnds(clockEnds),
-                    ...deletionTag
-                };
-                try {
-                    await addDoc(collection(db, path, FIRESTORE_PATHS.UPDATES), pkg);
-                } catch (pointerErr) {
-                    // Committed by an earlier send whose ack was lost: the
-                    // pointer is live (see isLostAckCommit).
-                    if (!isLostAckCommit(pointerErr)) {
-                        // Any other rejected write never commits (the SDK
-                        // retries transient errors itself), and the sync
-                        // retry pushes again under a new path: delete this
-                        // copy instead of orphaning it, in the background.
-                        deleteObject(storageRef).catch(err => {
-                            console.warn(`Failed to delete unreferenced update blob ${storagePath}`, err);
-                        });
-                        throw pointerErr;
-                    }
-                }
-                // A re-send may have re-created a pointer whose blob a
-                // compaction already reclaimed
-                await restoreMissingBlob(ctx.storage, storagePath, localDiff);
-                console.log(`Oversized initial sync diff (${localDiff.byteLength} bytes) offloaded to Cloud Storage: ${storagePath}`);
-            } else {
-                // Standard inline update
-                const pkg: any = {
-                    update: Bytes.fromUint8Array(localDiff),
-                    createdAt: serverTimestamp(),
-                    createdBy: uid,
-                    ...epochTag,
-                    ...aggregateClockEnds(clockEnds),
-                    ...deletionTag
-                };
-                await addDoc(collection(db, path, FIRESTORE_PATHS.UPDATES), pkg);
-            }
-            localUpdatesPushed = true;
-        }
-
         return {
             success: true,
             updatesApplied,
-            localUpdatesPushed,
+            localUpdatesPushed: false,
             lastSyncedDoc: lastUpdateDoc,
             syncedUpdateCount,
             lastHistoryDoc,
             snapshotVersion,
-            epoch: serverEpoch
+            epoch: serverEpoch,
+            ...(shouldPush && localDiff !== null ? { localDiff } : {}),
         };
     } catch (err) {
-        if (!isClientOfflineError(err)) {
-            console.error("Sync failed", err);
-        }
-        return {
-            success: false,
-            error: err instanceof Error ? err : new Error(String(err)),
-            updatesApplied: 0,
-            localUpdatesPushed: false,
-            lastSyncedDoc: null,
-            syncedUpdateCount: 0,
-            lastHistoryDoc: null,
-            snapshotVersion: null,
-            epoch: 0
-        };
+        return failedSync(err);
     }
+}
+
+/**
+ * Writes the local changes the server lacks as one update document.
+ *
+ * @param ctx - Sync context
+ * @param localDiff - The diff to push
+ * @param serverEpoch - The epoch initial sync adopted
+ * @throws When the diff was not written.
+ */
+async function pushLocalDiff(ctx: SyncContext, localDiff: Uint8Array, serverEpoch: number): Promise<void> {
+    const { db, path, uid } = ctx;
+
+    console.log("Pushing missing local updates to Firestore.");
+    const clockEnds = extractClockEnds(localDiff);
+    const epochTag = buildEpochTag(serverEpoch);
+    // Readers may already hold every struct (from a save that
+    // committed after the reads above); the flag keeps them from
+    // skipping its deletions as redundant.
+    const deletionTag = updateEndsWithDeletions(localDiff) ? { hasDeletions: true } : {};
+
+    if (diffNeedsStorage(localDiff.byteLength, DEFAULTS.INLINE_UPDATE_LIMIT)) {
+        // Storage-backed update: upload binary to Cloud Storage
+        const storagePath = largeUpdatePath(path, uid, Date.now(), generateSessionId());
+        const storageRef = ref(ctx.storage, storagePath);
+        await uploadBlob(ctx.storage, storagePath, localDiff);
+
+        // Write lightweight pointer document to updates collection
+        const pkg: any = {
+            updateStoragePath: storagePath,
+            createdAt: serverTimestamp(),
+            createdBy: uid,
+            ...epochTag,
+            ...aggregateClockEnds(clockEnds),
+            ...deletionTag
+        };
+        try {
+            await addDoc(collection(db, path, FIRESTORE_PATHS.UPDATES), pkg);
+        } catch (pointerErr) {
+            // Committed by an earlier send whose ack was lost: the
+            // pointer is live (see isLostAckCommit).
+            if (!isLostAckCommit(pointerErr)) {
+                // Any other rejected write never commits (the SDK
+                // retries transient errors itself), and the sync
+                // retry pushes again under a new path: delete this
+                // copy instead of orphaning it, in the background.
+                deleteObject(storageRef).catch(err => {
+                    console.warn(`Failed to delete unreferenced update blob ${storagePath}`, err);
+                });
+                throw pointerErr;
+            }
+        }
+        // A re-send may have re-created a pointer whose blob a
+        // compaction already reclaimed
+        await restoreMissingBlob(ctx.storage, storagePath, localDiff);
+        console.log(`Oversized initial sync diff (${localDiff.byteLength} bytes) offloaded to Cloud Storage: ${storagePath}`);
+    } else {
+        // Standard inline update
+        const pkg: any = {
+            update: Bytes.fromUint8Array(localDiff),
+            createdAt: serverTimestamp(),
+            createdBy: uid,
+            ...epochTag,
+            ...aggregateClockEnds(clockEnds),
+            ...deletionTag
+        };
+        await addDoc(collection(db, path, FIRESTORE_PATHS.UPDATES), pkg);
+    }
+}
+
+/** The result of an initial sync that failed with `err`. */
+function failedSync(err: unknown): SyncResult {
+    if (!isClientOfflineError(err)) {
+        console.error("Sync failed", err);
+    }
+    return {
+        success: false,
+        error: err instanceof Error ? err : new Error(String(err)),
+        updatesApplied: 0,
+        localUpdatesPushed: false,
+        lastSyncedDoc: null,
+        syncedUpdateCount: 0,
+        lastHistoryDoc: null,
+        snapshotVersion: null,
+        epoch: 0
+    };
 }
 
 /**

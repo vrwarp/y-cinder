@@ -320,7 +320,9 @@ export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> 
             if (updatesSnap.empty) {
                 hasMoreUpdates = false;
             } else {
-                for (const snap of updatesSnap.docs) {
+                // The getter builds a new array of new snapshots per access
+                const docs = updatesSnap.docs;
+                for (const snap of docs) {
                     const data = snap.data();
                     if (data) {
                         // Download storage-backed update if present
@@ -349,14 +351,18 @@ export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> 
                 }
 
                 // FIX: Verify cursor is committed to avoid "Invalid query" with pending serverTimestamp
-                const cursorIndex = pickPaginationCursorIndex(updatesSnap.docs);
+                const cursorIndex = pickPaginationCursorIndex(docs);
 
                 if (cursorIndex >= 0) {
-                    lastUpdateDoc = updatesSnap.docs[cursorIndex];
+                    lastUpdateDoc = docs[cursorIndex];
                     syncedUpdateCount += cursorIndex + 1;
                 }
 
-                hasMoreUpdates = hasMorePages(updatesSnap.docs.length, BATCH_SIZE);
+                // Unacknowledged writes sort after every committed document
+                // (their createdAt is still pending), so a page that ends in
+                // one is the last. Paging on from the cursor would only read
+                // them again: endlessly, once they fill a whole page.
+                hasMoreUpdates = hasMorePages(docs.length, BATCH_SIZE) && cursorIndex === docs.length - 1;
             }
         }
 
@@ -385,7 +391,8 @@ export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> 
             if (historySnap.empty) {
                 hasMoreHistory = false;
             } else {
-                historySnap.forEach(snap => {
+                const docs = historySnap.docs;
+                docs.forEach(snap => {
                     const data = snap.data();
                     if (data && data.segment) {
                         pendingUpdates.push({ type: 'history', data, priority: 2 });
@@ -393,17 +400,15 @@ export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> 
                 });
 
                 // FIX: Verify cursor is committed
-                let candidateDoc: QueryDocumentSnapshot | null = historySnap.docs[historySnap.docs.length - 1];
-                while (candidateDoc && candidateDoc.metadata.hasPendingWrites) {
-                    const idx = historySnap.docs.indexOf(candidateDoc);
-                    candidateDoc = idx > 0 ? historySnap.docs[idx - 1] : null;
+                const cursorIndex = pickPaginationCursorIndex(docs);
+
+                if (cursorIndex >= 0) {
+                    lastHistoryDoc = docs[cursorIndex];
                 }
 
-                if (candidateDoc) {
-                    lastHistoryDoc = candidateDoc;
-                }
-
-                hasMoreHistory = historySnap.docs.length === BATCH_SIZE;
+                // Without a committed document the cursor stays put, and the
+                // next query would return this same page
+                hasMoreHistory = hasMorePages(docs.length, BATCH_SIZE) && cursorIndex >= 0;
             }
         }
 

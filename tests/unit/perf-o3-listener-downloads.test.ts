@@ -267,4 +267,27 @@ describe('update listener storage-backed downloads', () => {
         expect(vi.getTimerCount()).toBe(0);
         expect(rec.started).toHaveLength(5);
     });
+
+    it('retries a blob Storage refuses about once a minute, until it is readable', async () => {
+        vi.useFakeTimers();
+        const doc = new Y.Doc();
+        const corrupted: string[] = [];
+        const stop = attach(doc, corrupted);
+        const [big] = typed(['big']);
+        deliver([pointer('big', big)]);
+        for (let second = 0; second < 3600; second++) {
+            await vi.advanceTimersByTimeAsync(1_000);
+            rec.open[0]?.fail('storage/unauthorized');
+        }
+        expect(rec.started.length).toBeGreaterThan(50);
+        expect(rec.started.length).toBeLessThan(80);
+
+        // The rules are fixed: the update still lands, without a new delivery
+        await vi.advanceTimersByTimeAsync(61_000);
+        rec.open[0].succeed(big);
+        await flush();
+        expect(doc.getText('t').toString()).toBe('big');
+        expect(corrupted).toEqual([]);
+        stop();
+    });
 });

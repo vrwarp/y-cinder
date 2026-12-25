@@ -1359,6 +1359,14 @@ async function updateDocExists(docRef: DocumentReference): Promise<boolean> {
  */
 const MAX_LISTENER_DOWNLOADS = 4;
 
+/**
+ * Longest wait between download attempts. The SDK spends two minutes of its
+ * own on network errors, 5xx and 429 before an attempt fails, so failures in
+ * quick succession are refusals (security rules, quota, billing): every
+ * client would repeat them for every such blob as long as it is open.
+ */
+const MAX_DOWNLOAD_BACKOFF_MS = 60_000;
+
 /** How soon a download backing off notices that its listener has stopped */
 const RETRY_WAIT_STEP_MS = 500;
 
@@ -1395,9 +1403,9 @@ function createLimiter(max: number): Limiter {
  * An update document is never delivered again, and neither is an unchanged
  * main document, so giving up on a network error would drop the update or
  * fold for the rest of the session. Failures are retried for as long as
- * the listener runs, with a backoff that stops growing after
- * DEFAULTS.MAX_RETRIES attempts; a permanent failure is rethrown so the
- * caller quarantines the document.
+ * the listener runs, with a backoff that grows up to
+ * MAX_DOWNLOAD_BACKOFF_MS; a permanent failure is rethrown so the caller
+ * quarantines the document.
  *
  * @param storage - Firebase Storage instance
  * @param storagePath - The blob path
@@ -1419,7 +1427,7 @@ async function downloadWithRetry(
             return await slot(async () => isStopped() ? null : getBytes(ref(storage, storagePath)));
         } catch (e) {
             if (isPermanentDownloadError(e)) throw e;
-            const backoff = calculateBackoff(Math.min(attempt, DEFAULTS.MAX_RETRIES));
+            const backoff = Math.min(calculateBackoff(attempt), MAX_DOWNLOAD_BACKOFF_MS);
             console.warn(`Failed to download ${storagePath} (attempt ${attempt}). Retrying in ${Math.floor(backoff)}ms...`, e);
             // In short steps: the timer keeps the doc in memory and a Node
             // process running, so it must not outlast the need for the blob.

@@ -97,8 +97,8 @@ export async function restoreMissingBlob(storage: FirebaseStorage, path: string,
 /**
  * A reclaimed update blob awaiting deletion (see reclaimUpdateBlobs in
  * compaction). `pointer` and `payload` are set for a pointer this client
- * merged, so that deleteUpdateBlobs can give the blob back to a pointer a
- * lost-ack re-send re-created.
+ * merged but another session wrote, so that deleteUpdateBlobs can give the
+ * blob back to a pointer a lost-ack re-send re-created.
  */
 export interface UpdateBlobReclaim {
     /** The blob's storage path. */

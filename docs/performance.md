@@ -811,7 +811,10 @@ document read per reclaimed blob). Whichever of the two runs second sees
 the other's step and uploads the blob again. Because that delete waits
 for the next cycle, a re-send can land anywhere in between, so the
 deferred entry keeps the payload it merged (in memory, only for
-storage-backed updates) until the re-read is done. Squash needs no check: a
+storage-backed updates) until the re-read is done. Neither applies to a
+pointer the compacting session wrote itself: compaction only takes
+documents without pending writes, so that write is acknowledged and never
+re-sent. Squash needs no check: a
 pointer re-created after it carries the old epoch and is deleted unread.
 Pinned by `tests/integration/lost_ack_large_update_pointer.test.ts`.
 

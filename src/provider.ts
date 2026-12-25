@@ -1288,6 +1288,9 @@ export class FireProvider extends ObservableV2<any> {
    * time on the main thread only to drop it for its origin.
    */
   private handleTransactionCleanup = (transaction: Y.Transaction): void => {
+    // Called once more when an earlier listener of this event tore the
+    // provider down: attaching again would never be undone
+    if (this._isDestroyed || this._epochFenced) return;
     if (isRemoteOrigin(transaction.origin)) {
       this.doc.off('update', this.handleUpdate);
     } else {

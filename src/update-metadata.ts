@@ -635,11 +635,10 @@ export function deleteSetCoveredByBlobs(
  * exactly "the server's union contains it"; a range only partly on the
  * server is kept whole (re-deleting the rest is idempotent).
  *
- * The delete-set is read from the diff itself and its re-encoding must
- * match the diff's trailing bytes, so the split point is the diff's own;
- * otherwise, and on any error, the diff is returned unchanged. A blob that
- * fails to parse proves nothing, so the result only errs towards pushing
- * more.
+ * The delete-set is read from the diff itself, right behind its structs,
+ * so the split point is the diff's own. When it does not end the diff, and
+ * on any error, the diff is returned unchanged. A blob that fails to parse
+ * proves nothing, so the result only errs towards pushing more.
  *
  * @param diff - A V1 update, typically `Y.encodeStateAsUpdate(doc, serverSV)`
  * @param getServerBlobs - Lazily provides the server blobs whose delete-sets
@@ -649,13 +648,16 @@ export function deleteSetCoveredByBlobs(
  *          itself when none can be dropped
  */
 export function withoutServerDeletions(diff: Uint8Array, getServerBlobs: () => Uint8Array[]): Uint8Array {
+    // Nothing to strip: a large first push is not walked to find that out
+    if (!updateEndsWithDeletions(diff)) {
+        return diff;
+    }
     try {
-        const diffDs = decodeDeleteSet(diff);
-        if (diffDs.clients.size === 0) {
-            return diff;
-        }
-        const dsSection = encodeDeleteSet(diffDs);
-        if (!endsWith(diff, dsSection)) {
+        const decoder = decoding.createDecoder(diff);
+        skipStructs(decoder);
+        const structsEnd = decoder.pos;
+        const diffDs = readDeleteSet(decoder);
+        if (diffDs.clients.size === 0 || decoder.pos !== diff.byteLength) {
             return diff;
         }
 
@@ -677,7 +679,6 @@ export function withoutServerDeletions(diff: Uint8Array, getServerBlobs: () => U
             return diff;
         }
 
-        const structsEnd = diff.byteLength - dsSection.byteLength;
         const missingSection = encodeDeleteSet(missing);
         const trimmed = new Uint8Array(structsEnd + missingSection.byteLength);
         trimmed.set(diff.subarray(0, structsEnd));
@@ -735,19 +736,6 @@ function deletionsMissingFrom(
 function encodeDeleteSet(ds: ReturnType<typeof Y.decodeUpdate>['ds']): Uint8Array {
     const encoded = Y.encodeSnapshot(Y.createSnapshot(ds, new Map()));
     return encoded.subarray(0, encoded.byteLength - 1);
-}
-
-function endsWith(bytes: Uint8Array, suffix: Uint8Array): boolean {
-    const offset = bytes.byteLength - suffix.byteLength;
-    if (offset < 0) {
-        return false;
-    }
-    for (let i = 0; i < suffix.byteLength; i++) {
-        if (bytes[offset + i] !== suffix[i]) {
-            return false;
-        }
-    }
-    return true;
 }
 
 /**

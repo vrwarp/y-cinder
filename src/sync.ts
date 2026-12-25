@@ -1359,6 +1359,9 @@ async function updateDocExists(docRef: DocumentReference): Promise<boolean> {
  */
 const MAX_LISTENER_DOWNLOADS = 4;
 
+/** How soon a download backing off notices that its listener has stopped */
+const RETRY_WAIT_STEP_MS = 500;
+
 type Limiter = <T>(task: () => Promise<T>) => Promise<T>;
 
 /** Runs at most `max` tasks at a time; further ones start in call order. */
@@ -1418,7 +1421,11 @@ async function downloadWithRetry(
             if (isPermanentDownloadError(e)) throw e;
             const backoff = calculateBackoff(Math.min(attempt, DEFAULTS.MAX_RETRIES));
             console.warn(`Failed to download ${storagePath} (attempt ${attempt}). Retrying in ${Math.floor(backoff)}ms...`, e);
-            await wait(backoff);
+            // In short steps: the timer keeps the doc in memory and a Node
+            // process running, so it must not outlast the need for the blob.
+            for (let left = backoff; left > 0 && !isStopped(); left -= RETRY_WAIT_STEP_MS) {
+                await wait(Math.min(left, RETRY_WAIT_STEP_MS));
+            }
         }
     }
     return null;

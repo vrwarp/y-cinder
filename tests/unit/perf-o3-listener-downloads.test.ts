@@ -247,4 +247,24 @@ describe('update listener storage-backed downloads', () => {
         expect(rec.started).toHaveLength(4);
         expect(doc.getText('t').toString()).toBe('');
     });
+
+    it('does not wait out a retry backoff after the listener stopped', async () => {
+        vi.useFakeTimers();
+        const doc = new Y.Doc();
+        const stop = attach(doc);
+        deliver([pointer('big', typed(['big'])[0])]);
+        // Up to the fifth failure, which backs off for 3.2 seconds
+        for (let attempt = 1; attempt <= 5; attempt++) {
+            await vi.advanceTimersByTimeAsync(2_000);
+            rec.open[0].fail('storage/retry-limit-exceeded');
+        }
+        await vi.advanceTimersByTimeAsync(100);
+        expect(vi.getTimerCount()).toBe(1);
+
+        stop();
+        await vi.advanceTimersByTimeAsync(500);
+
+        expect(vi.getTimerCount()).toBe(0);
+        expect(rec.started).toHaveLength(5);
+    });
 });

@@ -3,7 +3,8 @@ import * as Y from 'yjs';
 export const extractYDocState = (doc: Y.Doc): any => {
     const res: any = {};
     for (const [name, type] of doc.share.entries()) {
-        if (type.constructor.name !== 'AbstractType') {
+        // By identity: minification renames classes, so names cannot be matched.
+        if (type.constructor !== Y.AbstractType) {
             try {
                 res[name] = (type as any).toJSON ? (type as any).toJSON() : undefined;
             } catch (e) {
@@ -20,7 +21,7 @@ export const extractYDocState = (doc: Y.Doc): any => {
                 if (item.parent === type) {
                     if (item.parentSub !== null) {
                         isMap = true;
-                    } else if (item.content && (item.content.constructor.name === 'ContentString' || item.content.constructor.name === 'ContentFormat')) {
+                    } else if (item.content && (item.content instanceof Y.ContentString || item.content instanceof Y.ContentFormat)) {
                         isText = true;
                     } else {
                         isArray = true;
@@ -167,7 +168,7 @@ export const formatDataForDisplay = (data: any, structLimit = Infinity): string 
                      addReq(s.right);
                      addReq(s.origin);
                      addReq(s.rightOrigin);
-                     if (s.parent && s.parent.constructor && s.parent.constructor.name === 'ID') {
+                     if (s.parent instanceof Y.ID) {
                          addReq(s.parent);
                      }
                 }

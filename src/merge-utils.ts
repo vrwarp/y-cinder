@@ -367,7 +367,12 @@ function postToWorker(
         const timer = setTimeout(() => {
             if (pendingRequests.has(id)) {
                 pendingRequests.delete(id);
-                scheduleIdleStop();
+                // The worker is hung or still computing this request, which
+                // is about to run here as well. With nothing else pending,
+                // stop it: a later request would only queue behind it.
+                if (pendingRequests.size === 0) {
+                    stopWorker();
+                }
                 console.warn('Worker merge timed out, falling back to main thread');
                 try {
                     resolve(fallback());

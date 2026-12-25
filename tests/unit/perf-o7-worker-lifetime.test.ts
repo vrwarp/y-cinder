@@ -135,3 +135,36 @@ describe('idle shutdown', () => {
         expect(FakeWorker.instances).toHaveLength(2);
     });
 });
+
+describe('a request that times out', () => {
+    it('stops the worker still computing it, so the next request gets a fresh one', async () => {
+        const mod = await loadModule();
+        const slow = mod.mergeUpdatesAsync([update()]);
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(await slow).toEqual(update());
+        expect(FakeWorker.instances[0].terminated).toBe(true);
+
+        const next = mod.mergeUpdatesAsync([update()]);
+        expect(FakeWorker.instances).toHaveLength(2);
+        expect(FakeWorker.instances[0].posted).toHaveLength(1);
+        const result = update();
+        FakeWorker.instances[1].respond(0, { result });
+        expect(await next).toBe(result);
+    });
+
+    it('leaves the worker alone while it still owes another request', async () => {
+        const mod = await loadModule();
+        const merge = mod.mergeUpdatesAsync([update()]);
+        const diff = mod.diffUpdateAsync(update(), new Uint8Array([0]));
+
+        // The diff gives up after 5 s; the merge ahead of it is still running
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(await diff).toEqual(Y.diffUpdate(update(), new Uint8Array([0])));
+        expect(FakeWorker.instances[0].terminated).toBe(false);
+
+        const result = update();
+        FakeWorker.instances[0].respond(0, { result });
+        expect(await merge).toBe(result);
+        expect(FakeWorker.instances).toHaveLength(1);
+    });
+});

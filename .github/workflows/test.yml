@@ -63,7 +63,9 @@ jobs:
   # One check, named as before, that passes only if every shard did
   test:
     needs: shard
-    if: ${{ !cancelled() }}
+    # Runs even when the run is cancelled, and fails then: branch protection
+    # counts a skipped check as passed
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
 

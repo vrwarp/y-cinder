@@ -486,13 +486,12 @@ export class FireProvider extends ObservableV2<any> {
       beforeSquash,
       minUpdates,
       deferredUpdateBlobs: this._deferredUpdateBlobs,
+      // FIX: Pause history listener during compaction to avoid contention/deadlock in emulator
+      onWorkFound: () => {
+        this._unsubscribeHistory?.();
+        this._unsubscribeHistory = null;
+      },
     };
-
-    // FIX: Pause history listener during compaction to avoid contention/deadlock in emulator
-    if (this._unsubscribeHistory) {
-      this._unsubscribeHistory();
-      this._unsubscribeHistory = null;
-    }
 
     try {
       this._recordCompactionResult(await performTieredCompaction(ctx, attempt));

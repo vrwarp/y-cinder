@@ -164,6 +164,14 @@ export interface CompactionContext {
      */
     deferredUpdateBlobs?: UpdateBlobReclaim[];
     /**
+     * Called (on each attempt) once the cycle holds the lock and has
+     * something to compact, before it commits anything. The provider
+     * pauses its history listener here, not up front: resuming costs a
+     * new query, and of all the clients a threshold crossing triggers,
+     * only the lock winner compacts.
+     */
+    onWorkFound?: () => void;
+    /**
      * Test seam: inline cap for the delete-set fingerprint field.
      * Defaults to DEFAULTS.MAX_DELETE_SET_FIELD_BYTES.
      * @internal
@@ -365,6 +373,7 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
         if (updatesSnap.empty && prefetchedHistory.empty) {
             return { success: true, type: 'none', updatesCompacted: 0, historySegmentsMerged: 0 };
         }
+        ctx.onWorkFound?.();
 
         // Only committed documents. The query also returns this client's
         // own writes the server has not acknowledged yet (latency

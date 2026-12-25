@@ -100,7 +100,8 @@ describe('history listener cursor across compactions', () => {
 
     /** Runs one cycle that writes `docs` while the listener is paused. */
     const cycle = async (...docs: any[]) => {
-        vi.mocked(tieredCompaction).mockImplementationOnce(async () => {
+        vi.mocked(tieredCompaction).mockImplementationOnce(async (ctx) => {
+            ctx.onWorkFound?.();
             expect(fake.live.size, 'listener paused').toBe(0);
             fake.segments.push(...docs);
             return { success: true, type: 'history', updatesCompacted: docs.length, historySegmentsMerged: 0 };
@@ -139,7 +140,7 @@ describe('history listener cursor across compactions', () => {
 
         await cycle(segment('a1'));
         await cycle(segment('a2'));
-        await cycle(); // lost the lock: nothing new
+        await cycle(); // nothing new for this client
         // Written by another client while the listener is live
         const live = segment('a3');
         fake.segments.push(live);

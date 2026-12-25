@@ -877,20 +877,33 @@ export function createUpdateListener(ctx: SyncContext, startAfterDoc: QueryDocum
     // trigger hands them to compaction, which drains oldest-first.
     let backlog = syncedUpdateCount;
 
+    // Whether the doc already holds everything an update document carries
+    // (clocks cannot prove that for deletions, see update-metadata)
+    const isHeld = (data: any): boolean =>
+        !data.hasDeletions && data.clientIDs?.length > 0 && data.clientClocks?.length > 0 &&
+        isUpdateRedundant(localClocks, data.clientIDs, data.clientClocks);
+
+    // One delivery can carry any number of pointers (a tab resuming after
+    // hours offline), each to a blob above INLINE_UPDATE_LIMIT.
+    const downloadSlot = createLimiter(MAX_LISTENER_DOWNLOADS);
+
     // Defined outside the snapshot callback: a closure created in there keeps
     // the callback's whole scope alive, i.e. every inline update delivered
     // together with the pointer, for as long as the download runs or retries.
-    const applyStoredUpdate = async (docRef: DocumentReference, storagePath: string): Promise<void> => {
+    const applyStoredUpdate = async (docRef: DocumentReference, data: any): Promise<void> => {
+        // A fold or segment can bring the update in while it waits for its
+        // slot, downloads or retries: nothing is left to fetch or apply then.
+        const isSettled = () => isStopped() || isHeld(data);
         try {
-            const buffer = await downloadWithRetry(ctx.storage, storagePath, isStopped);
+            const buffer = await downloadWithRetry(ctx.storage, data.updateStoragePath, isSettled, downloadSlot);
             // Listener may have stopped (or the provider been destroyed) while downloading
-            if (buffer === null || isStopped()) return;
+            if (buffer === null || isSettled()) return;
             Y.applyUpdate(ydoc, new Uint8Array(buffer), FIREBASE_ORIGINS.UPDATE);
         } catch (e) {
             // Compacted away mid-download: the blob is deleted once the
             // pointer's deletion commits, and the fold or segment holding the
             // update arrives through the other listeners.
-            if (isPermanentDownloadError(e) && !(await updateDocExists(docRef))) {
+            if (isPermanentDownloadError(e) && (isSettled() || !(await updateDocExists(docRef)))) {
                 return;
             }
             console.error(`Failed to apply storage-backed update ${docRef.id} (quarantined)`, e);
@@ -954,7 +967,7 @@ export function createUpdateListener(ctx: SyncContext, startAfterDoc: QueryDocum
 
                 // Handle storage-backed update (oversized diff offloaded to Cloud Storage)
                 if (plan.kind === 'download') {
-                    applyStoredUpdate(change.doc.ref, plan.storagePath);
+                    applyStoredUpdate(change.doc.ref, data);
                     return;
                 }
 
@@ -969,8 +982,7 @@ export function createUpdateListener(ctx: SyncContext, startAfterDoc: QueryDocum
                 for (const { docId, data } of inlineBatch) {
                     // Re-check redundancy as the state vector evolves within
                     // the batch (preserves the sequential semantics)
-                    if (!data.hasDeletions && data.clientIDs?.length > 0 && data.clientClocks?.length > 0 &&
-                        isUpdateRedundant(localClocks, data.clientIDs, data.clientClocks)) {
+                    if (isHeld(data)) {
                         continue;
                     }
                     try {
@@ -1340,6 +1352,40 @@ async function updateDocExists(docRef: DocumentReference): Promise<boolean> {
 }
 
 /**
+ * Storage-backed updates the update listener downloads at a time. Their
+ * blobs are all above INLINE_UPDATE_LIMIT and are held in memory until
+ * applied. The slots go out in delivery order, so an update rarely lands
+ * before the one it depends on (Yjs re-encodes it to park it until then).
+ */
+const MAX_LISTENER_DOWNLOADS = 4;
+
+type Limiter = <T>(task: () => Promise<T>) => Promise<T>;
+
+/** Runs at most `max` tasks at a time; further ones start in call order. */
+function createLimiter(max: number): Limiter {
+    let running = 0;
+    const waiting: (() => void)[] = [];
+    return async (task) => {
+        if (running < max) {
+            running++;
+        } else {
+            // The finishing task hands its slot over
+            await new Promise<void>(resolve => waiting.push(resolve));
+        }
+        try {
+            return await task();
+        } finally {
+            const next = waiting.shift();
+            if (next) {
+                next();
+            } else {
+                running--;
+            }
+        }
+    };
+}
+
+/**
  * Downloads a blob for a listener (a storage-backed update or a snapshot),
  * retrying failures that may be transient.
  *
@@ -1353,16 +1399,21 @@ async function updateDocExists(docRef: DocumentReference): Promise<boolean> {
  * @param storage - Firebase Storage instance
  * @param storagePath - The blob path
  * @param isStopped - Whether the listener has stopped
+ * @param slot - Runs each attempt, so that attempts sharing it are bounded.
+ *   A download waiting out a backoff holds no slot: one that keeps failing
+ *   never blocks the others.
  * @returns The blob, or null when the listener stopped first
  */
 async function downloadWithRetry(
     storage: FirebaseStorage,
     storagePath: string,
-    isStopped: () => boolean
+    isStopped: () => boolean,
+    slot: Limiter = task => task()
 ): Promise<ArrayBuffer | null> {
     for (let attempt = 1; !isStopped(); attempt++) {
         try {
-            return await getBytes(ref(storage, storagePath));
+            // Asked again once the slot is free: it can take a while
+            return await slot(async () => isStopped() ? null : getBytes(ref(storage, storagePath)));
         } catch (e) {
             if (isPermanentDownloadError(e)) throw e;
             const backoff = calculateBackoff(Math.min(attempt, DEFAULTS.MAX_RETRIES));

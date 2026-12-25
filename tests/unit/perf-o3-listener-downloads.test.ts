@@ -57,7 +57,7 @@ vi.mock('@firebase/storage', async (importOriginal) => {
 });
 
 import * as Y from 'yjs';
-import { Bytes } from '@firebase/firestore';
+import { Bytes, getDocFromServer } from '@firebase/firestore';
 import { createUpdateListener, type SyncContext } from '../../src/sync';
 import { aggregateClockEnds, extractClockEnds } from '../../src/update-metadata';
 
@@ -67,10 +67,10 @@ let nextId = 0;
 function deliver(docs: Record<string, unknown>[]): void {
     rec.deliver!({
         size: docs.length,
-        docChanges: () => docs.map(data => ({
-            type: 'added',
-            doc: { id: `doc-${nextId++}`, ref: {}, metadata: { hasPendingWrites: false }, data: () => data },
-        })),
+        docChanges: () => docs.map(data => {
+            const id = `doc-${nextId++}`;
+            return { type: 'added', doc: { id, ref: { id }, metadata: { hasPendingWrites: false }, data: () => data } };
+        }),
     });
 }
 
@@ -133,5 +133,118 @@ describe('update listener storage-backed downloads', () => {
         rec.open[0].succeed(big);
         await flush();
         expect(doc.getText('t').toString()).toContain('big');
+    });
+
+    it('bounds how many blobs of one delivery are in memory at a time', async () => {
+        const doc = new Y.Doc();
+        attach(doc);
+        const words = Array.from({ length: 12 }, (_, i) => `w${i} `);
+        const updates = typed(words);
+        const blobs = new Map(updates.map((u, i) => [`big-${i}`, u]));
+
+        deliver(updates.map((u, i) => pointer(`big-${i}`, u)));
+        await flush();
+
+        let peak = 0;
+        while (rec.open.length > 0) {
+            peak = Math.max(peak, rec.open.length);
+            const { path, succeed } = rec.open[0];
+            succeed(blobs.get(path)!);
+            await flush();
+        }
+
+        expect(peak).toBeGreaterThan(1);
+        expect(peak).toBeLessThanOrEqual(4);
+        // Oldest first, each once, and nothing is lost
+        expect(rec.started).toEqual(updates.map((_u, i) => `big-${i}`));
+        expect(doc.getText('t').toString()).toBe(words.join(''));
+        expect(doc.store.pendingStructs).toBeNull();
+    });
+
+    it('lets the other downloads go on while some keep failing', async () => {
+        vi.useFakeTimers();
+        const doc = new Y.Doc();
+        const corrupted: string[] = [];
+        const stop = attach(doc, corrupted);
+        // One independent update per client; the first six are unreadable
+        const updates = Array.from({ length: 10 }, (_, i) => typed([`<${i}>`])[0]);
+
+        deliver(updates.map((u, i) => pointer(`big-${i}`, u)));
+        for (let round = 0; round < 12; round++) {
+            await flush();
+            for (const { path, succeed, fail } of [...rec.open]) {
+                const i = Number(path.slice('big-'.length));
+                if (i < 6) fail('storage/unauthorized');
+                else succeed(updates[i]);
+            }
+        }
+
+        const text = doc.getText('t').toString();
+        for (let i = 6; i < 10; i++) expect(text).toContain(`<${i}>`);
+        expect(corrupted).toEqual([]);
+        stop();
+        await vi.runAllTimersAsync();
+        expect(rec.open).toEqual([]);
+    });
+
+    it('drops a queued download once the doc got the update another way', async () => {
+        const doc = new Y.Doc();
+        attach(doc);
+        const updates = Array.from({ length: 6 }, (_, i) => typed([`<${i}>`])[0]);
+
+        deliver(updates.map((u, i) => pointer(`big-${i}`, u)));
+        await flush();
+        const applied: unknown[] = [];
+        // A fold holding all of them arrives through the snapshot listener
+        for (const u of updates) Y.applyUpdate(doc, u, 'fold');
+        doc.on('afterTransaction', (tr: Y.Transaction) => applied.push(tr.origin));
+        while (rec.open.length > 0) {
+            rec.open[0].succeed(updates[Number(rec.open[0].path.slice('big-'.length))]);
+            await flush();
+        }
+
+        expect(rec.started).toEqual(['big-0', 'big-1', 'big-2', 'big-3']);
+        // The blobs that were already on their way are not decoded either
+        expect(applied).toEqual([]);
+    });
+
+    it('does not ask the server about a reclaimed blob once the doc holds its update', async () => {
+        vi.mocked(getDocFromServer).mockClear();
+        const doc = new Y.Doc();
+        const corrupted: string[] = [];
+        attach(doc, corrupted);
+        const [held, lost] = [typed(['held'])[0], typed(['lost'])[0]];
+        vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+        deliver([pointer('held', held), pointer('lost', lost)]);
+        await flush();
+        Y.applyUpdate(doc, held, 'fold');
+        rec.open[0].fail('storage/object-not-found');
+        await flush();
+        expect(getDocFromServer).not.toHaveBeenCalled();
+        expect(corrupted).toEqual([]);
+
+        // A blob missing behind a live pointer the doc lacks is still reported
+        rec.open[0].fail('storage/object-not-found');
+        await flush();
+        expect(getDocFromServer).toHaveBeenCalledTimes(1);
+        expect(corrupted).toHaveLength(1);
+    });
+
+    it('starts no queued download after the listener stopped', async () => {
+        const doc = new Y.Doc();
+        const stop = attach(doc);
+        const updates = Array.from({ length: 6 }, (_, i) => typed([`<${i}>`])[0]);
+
+        deliver(updates.map((u, i) => pointer(`big-${i}`, u)));
+        await flush();
+        stop();
+        while (rec.open.length > 0) {
+            rec.open[0].succeed(updates[0]);
+            await flush();
+        }
+
+        expect(rec.started).toHaveLength(4);
+        expect(doc.getText('t').toString()).toBe('');
     });
 });

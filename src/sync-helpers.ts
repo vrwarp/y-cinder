@@ -502,9 +502,15 @@ export function rebaseIfPending(ydoc: Y.Doc, localSVMap: Map<number, number>): v
     if (ydoc.store.pendingStructs === null) {
         return;
     }
-    localSVMap.clear();
-    for (const [client, clock] of Y.decodeStateVector(Y.encodeStateVector(ydoc))) {
-        localSVMap.set(client, clock);
+    // Runs once per applied item for as long as anything stays parked, so
+    // the clocks are read from the store: encoding the state vector would
+    // sort and serialize every client the document ever had, per item.
+    const clients = ydoc.store.clients;
+    for (const client of localSVMap.keys()) {
+        if (!clients.has(client)) localSVMap.delete(client);
+    }
+    for (const client of clients.keys()) {
+        localSVMap.set(client, Y.getState(ydoc.store, client));
     }
 }
 

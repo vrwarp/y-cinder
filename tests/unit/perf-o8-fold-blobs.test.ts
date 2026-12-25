@@ -307,3 +307,42 @@ describe('Storage requests of a fold', () => {
         expect(fake.log.findIndex(l => l.startsWith('remove:'))).toBeGreaterThan(commit);
     });
 });
+
+describe('downloads of storage-backed updates', () => {
+    const downloads = () => fake.log.filter(l => l.startsWith('download:') && l.includes('/large_updates/'));
+
+    it('run a few at a time and merge every update', async () => {
+        const w = writer();
+        for (let i = 0; i < 40; i++) addOffloaded(w.edit());
+        let pending = 0;
+        let peak = 0;
+        fake.onStorage = async (op) => {
+            if (op !== 'download') return;
+            peak = Math.max(peak, ++pending);
+            await new Promise(resolve => setTimeout(resolve, 0));
+            pending--;
+        };
+
+        const result = await compact(context());
+
+        expect(result).toMatchObject({ success: true, type: 'snapshot', updatesCompacted: 40 });
+        expect(downloads()).toHaveLength(40);
+        expect(peak).toBeGreaterThan(1);
+        expect(peak).toBeLessThanOrEqual(8);
+        const loaded = new Y.Doc();
+        Y.applyUpdate(loaded, fake.blobs.get(fake.docs.get(PATH)!.snapshotStoragePath)!);
+        expect(loaded.getMap('m').toJSON()).toEqual(w.ydoc.getMap('m').toJSON());
+    });
+
+    it('stop once one of them failed', async () => {
+        const w = writer();
+        const first = addOffloaded(w.edit());
+        for (let i = 0; i < 39; i++) addOffloaded(w.edit());
+        fake.blobs.delete(first);
+
+        const result = await compact(context());
+
+        expect(result.success).toBe(false);
+        expect(downloads().length).toBeLessThan(20);
+    });
+});

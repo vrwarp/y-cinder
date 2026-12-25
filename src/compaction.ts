@@ -188,6 +188,32 @@ export interface CompactionResult {
     previousVersion?: number;
 }
 
+/** Storage-backed updates one cycle downloads at the same time. */
+const MAX_PARALLEL_DOWNLOADS = 6;
+
+/**
+ * `Promise.all(items.map(fn))` with at most `limit` calls pending. Rejects
+ * with the first failure and starts no further calls after it.
+ */
+async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+    const results = new Array<R>(items.length);
+    let next = 0;
+    let failed = false;
+    const worker = async () => {
+        while (!failed && next < items.length) {
+            const index = next++;
+            try {
+                results[index] = await fn(items[index]);
+            } catch (e) {
+                failed = true;
+                throw e;
+            }
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+    return results;
+}
+
 /**
  * What a committed compaction transaction did: its result, and the
  * documents it deleted (whose Storage blobs the cycle then reclaims).
@@ -372,8 +398,12 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
         // history documents are immutable (only ever created or deleted),
         // so neither this step nor the commit transaction re-fetches them
         // (see "Deletion" in the module header): that would only double
-        // the read cost. Storage-backed payloads are downloaded in parallel.
-        const updateResults = await Promise.all(updateDocs.map(async (uDoc) => {
+        // the read cost. Storage-backed payloads are downloaded in parallel,
+        // a few at a time: each is about 1 MB or more, and up to
+        // MAX_COMPACTION_UPDATES of them sharing one connection can all run
+        // into the Storage retry limit together. The first failure aborts
+        // the cycle, so it also stops the downloads not started yet.
+        const updateResults = await mapWithConcurrency(updateDocs, MAX_PARALLEL_DOWNLOADS, async (uDoc) => {
             const data = uDoc.data() as Record<string, any>;
             const plan = planUpdateDoc(data, currentEpoch);
             const blobPath = updateBlobPath(data);
@@ -414,7 +444,7 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
                 };
             }
             return null;
-        }));
+        });
         const updatesToProcess = updateResults.filter((u): u is { ref: DocumentReference; data: Uint8Array; createdAt: Timestamp } => u !== null);
 
         // === STEP 3: Choose compaction mode ===

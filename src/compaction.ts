@@ -950,18 +950,32 @@ async function performCompactionTransaction(params: {
     const { db, path, uid, verifiedUpdateRefs, verifiedHistoryRefs, staleRefs, storagePath, candidate, stateVectorB64, deleteSetUpdate, deleteSetStoragePath, foldTail, expectedVersion } = params;
 
     return await runTransaction(db, async (transaction) => {
-        // === STEP A: THE KILL SWITCH ===
+        const mainRef = doc(db, path);
         const lockRef = doc(db, path, FIRESTORE_PATHS.LOCK_COMPACTION);
-        const lockSnap = await transaction.get(lockRef);
+        const [lockSnap, mainSnap] = await Promise.all([transaction.get(lockRef), transaction.get(mainRef)]);
 
+        // The SDK re-runs this body when the response to a commit was lost.
+        // The snapshot path is unique to this attempt, so a main document
+        // that names it proves that commit landed, deletes included. Taken
+        // for a version race, the cycle would report a failure and leave
+        // every blob it replaced in Storage.
+        if (mainSnap.exists() && mainSnap.data()?.snapshotStoragePath === storagePath) {
+            return {
+                result: buildSnapshotResult({
+                    updatesCompacted: verifiedUpdateRefs.length,
+                    historySegmentsMerged: verifiedHistoryRefs.length,
+                    currentVersion: expectedVersion,
+                }),
+                deletedRefs: [...verifiedUpdateRefs, ...verifiedHistoryRefs, ...staleRefs],
+            };
+        }
+
+        // === STEP A: THE KILL SWITCH ===
         if (!lockSnap.exists() || lockSnap.data().owner !== uid) {
             throw new Error("Lock lost or expired during compaction phase - Aborting write.");
         }
 
-        // === STEP B: Read current state & verify version ===
-        const mainRef = doc(db, path);
-        const mainSnap = await transaction.get(mainRef);
-
+        // === STEP B: Verify version ===
         let currentVersion = 0;
         if (mainSnap.exists()) {
             const data = mainSnap.data();

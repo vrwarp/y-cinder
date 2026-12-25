@@ -13,24 +13,19 @@ export const extractYDocState = (doc: Y.Doc): any => {
             continue;
         }
 
+        // Read the type's own item list: scanning the whole store for items
+        // belonging to it costs types x items. Any string or format item makes
+        // it a text, including ones after a deleted or embedded first item.
+        const start = (type as any)._start;
         let isText = false;
-        let isArray = false;
-        let isMap = false;
-        for (const [, items] of doc.store.clients) {
-            for (const item of items) {
-                if (item.parent === type) {
-                    if (item.parentSub !== null) {
-                        isMap = true;
-                    } else if (item.content && (item.content instanceof Y.ContentString || item.content instanceof Y.ContentFormat)) {
-                        isText = true;
-                    } else {
-                        isArray = true;
-                    }
-                    break;
-                }
+        for (let item = start; item !== null; item = item.right) {
+            if (item.content instanceof Y.ContentString || item.content instanceof Y.ContentFormat) {
+                isText = true;
+                break;
             }
-            if (isMap || isText || isArray) break;
         }
+        const isArray = !isText && start !== null;
+        const isMap = start === null && (type as any)._map.size > 0;
 
         try {
             if (isMap) res[name] = doc.getMap(name).toJSON();

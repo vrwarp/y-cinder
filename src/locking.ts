@@ -113,6 +113,8 @@ async function probeClockSkew(
         });
     };
     const overdue = isSecondProbe ? undefined : setTimeout(queueDelete, PROBE_ACK_TIMEOUT_MS);
+    // Don't keep a Node.js process alive just for this timer
+    (overdue as any)?.unref?.();
 
     try {
         await setDoc(ref, { t: serverTimestamp() });

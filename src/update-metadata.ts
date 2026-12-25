@@ -333,24 +333,32 @@ export function extractAllMetadata(update: Uint8Array): UpdateMetadata[] {
  * its struct tree.
  *
  * This is the hot-path replacement for `extractAllMetadata` + `clockEnd`:
- * `Y.parseUpdateMeta` walks the update with the lazy decoder (no
- * Item/content objects are allocated), which matters when the update is a
- * large merged blob — e.g. the debounced save after a long offline
- * session, or a snapshot-sized diff. The resulting map is identical to the
- * `clockEnd` values `extractAllMetadata` computes from the decoded structs.
+ * `skipStructs` walks the update without building any struct (`Y.parseUpdateMeta`
+ * builds each one, content included, to read its length), which matters when
+ * the update is a large merged blob — e.g. the debounced save after a long
+ * offline session, or a snapshot-sized diff. The resulting map is identical
+ * to the `clockEnd` values `extractAllMetadata` computes from the decoded
+ * structs.
  *
  * IMPORTANT: this must NOT be implemented with
  * `Y.encodeStateVectorFromUpdate`. That function answers "what document
  * state does this update produce from scratch" — for any update whose
  * structs do not start at clock 0 (i.e. every mid-life incremental save)
  * the leading gap makes the answer EMPTY, which silently disabled the
- * redundancy-skip metadata on all such updates. `parseUpdateMeta` reports
- * the actual [from, to) clock ranges the blob contains.
+ * redundancy-skip metadata on all such updates. The walk (like
+ * `parseUpdateMeta`) reports the clocks where the blob's structs end.
  *
  * @param update - The Yjs update blob to parse
  * @returns Map of clientID -> end clock. Empty map on parse error.
  */
 export function extractClockEnds(update: Uint8Array): Map<number, number> {
+    try {
+        const clockEnds = new Map<number, number>();
+        skipStructs(decoding.createDecoder(update), clockEnds);
+        return clockEnds;
+    } catch {
+        // Corrupt, or something only Yjs knows how to read: ask Yjs
+    }
     try {
         return Y.parseUpdateMeta(update).to;
     } catch (e) {

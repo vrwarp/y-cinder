@@ -851,8 +851,12 @@ export function createUpdateListener(ctx: SyncContext, startAfterDoc: QueryDocum
         );
     }
 
-    // Cache local state vector for redundancy checks (P3.0 Optimization)
-    let localSVMap = Y.decodeStateVector(Y.encodeStateVector(ydoc));
+    // Redundancy checks read the clocks they need from the struct store, O(1)
+    // per client. A cached state vector would have to be re-parsed from every
+    // update and rebuilt in O(clients) while structs are parked, and it misses
+    // whatever reaches the doc without passing through this listener (folds,
+    // segments, local persistence, another provider on the same doc).
+    const localClocks = { get: (client: number) => Y.getState(ydoc.store, client) };
 
     // Rate-limit compaction triggers: above the threshold, every snapshot
     // delivery on every client would otherwise fire a (mostly futile) lock
@@ -919,17 +923,9 @@ export function createUpdateListener(ctx: SyncContext, startAfterDoc: QueryDocum
                     currentEpoch: ctx.getEpoch?.() ?? 0,
                     docId,
                     corruptedDocIds: ctx.corruptedDocIds,
-                    localSVMap,
+                    localSVMap: localClocks,
                 });
 
-                if (plan.kind === 'skip-own') {
-                    // Refresh the clocks it touches anyway so later checks stay accurate.
-                    refreshLocalClocks({ type: 'update', data }, ydoc, localSVMap);
-                    // Our initial-sync push also carries any structs parked in
-                    // pendingStructs; re-base while anything is still parked.
-                    rebaseIfPending(ydoc, localSVMap);
-                    return;
-                }
                 if (plan.kind !== 'download' && plan.kind !== 'apply-inline') {
                     return;
                 }
@@ -943,9 +939,6 @@ export function createUpdateListener(ctx: SyncContext, startAfterDoc: QueryDocum
                             if (buffer === null || isStopped()) return;
                             const update = new Uint8Array(buffer);
                             Y.applyUpdate(ydoc, update, FIREBASE_ORIGINS.UPDATE);
-                            // Incremental update of cached state vector (P3.0 Optimization)
-                            refreshLocalClocks({ type: 'update', data }, ydoc, localSVMap);
-                            rebaseIfPending(ydoc, localSVMap);
                         } catch (e) {
                             // Compacted away mid-download: the blob is
                             // deleted once the pointer's deletion commits,
@@ -974,15 +967,12 @@ export function createUpdateListener(ctx: SyncContext, startAfterDoc: QueryDocum
                     // Re-check redundancy as the state vector evolves within
                     // the batch (preserves the sequential semantics)
                     if (!data.hasDeletions && data.clientIDs?.length > 0 && data.clientClocks?.length > 0 &&
-                        isUpdateRedundant(localSVMap, data.clientIDs, data.clientClocks)) {
+                        isUpdateRedundant(localClocks, data.clientIDs, data.clientClocks)) {
                         continue;
                     }
                     try {
                         const update = (data.update as Bytes).toUint8Array();
                         Y.applyUpdate(ydoc, update, FIREBASE_ORIGINS.UPDATE);
-                        // Incremental update of cached state vector (P3.0 Optimization)
-                        refreshLocalClocks({ type: 'update', data }, ydoc, localSVMap);
-                        rebaseIfPending(ydoc, localSVMap);
                     } catch (e) {
                         console.error(`Failed to apply update ${docId} (quarantined)`, e);
                         ctx.corruptedDocIds?.add(docId);

@@ -36,9 +36,8 @@ export type IncomingUpdatePlan =
  *
  * Order matters and is deliberate. The epoch fence runs first so a
  * pre-squash document can never reach the doc by any later path. The
- * own-write check comes before redundancy because our own updates still
- * need their metadata folded into the cached state vector even though the
- * blob is not applied — the caller relies on that distinction.
+ * own-write check comes before redundancy: the local doc holds our own
+ * updates whatever their metadata says, so their clocks are not looked at.
  *
  * @param data - The Firestore document data.
  * @param context - Local identity, epoch, quarantine set and state vector.
@@ -51,7 +50,7 @@ export function planIncomingUpdate(
         currentEpoch: number;
         docId?: string;
         corruptedDocIds?: Set<string>;
-        localSVMap: Map<number, number>;
+        localSVMap: Pick<Map<number, number>, 'get'>;
     },
 ): IncomingUpdatePlan {
     const { uid, currentEpoch, docId, corruptedDocIds, localSVMap } = context;

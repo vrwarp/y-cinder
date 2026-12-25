@@ -498,7 +498,7 @@ export function aggregateMetadata(metas: UpdateMetadata[]): {
  * ```
  */
 export function isUpdateRedundant(
-    localSVMap: Map<number, number>,
+    localSVMap: Pick<Map<number, number>, 'get'>,
     clientIDs: number[],
     clientClocks: number[]
 ): boolean {

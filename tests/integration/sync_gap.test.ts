@@ -4,6 +4,7 @@ import { getFirestore, collection, addDoc, serverTimestamp, Bytes, QueryDocument
 import * as Y from 'yjs';
 import { setupEmulator, clearFirestore } from '../utils/emulator';
 import { seedFromString, getStableDate } from '../unit/prng';
+import { waitForConditionEquals } from '../utils/wait';
 import { performInitialSync, createUpdateListener, SyncContext, SyncResult } from '../../src/sync';
 import { DEFAULTS, FIRESTORE_PATHS } from '../../src/types';
 
@@ -103,43 +104,16 @@ describe('Sync Gap Race Condition', () => {
         // Re-create ydoc to be clean (though it was empty after sync anyway)
         // We are testing if the listener applies the updates to the doc.
 
-        return new Promise<void>((resolve, reject) => {
-            // Listen for updates on the Yjs doc
-            ydoc.on('update', (update: Uint8Array, origin: any) => {
-                // Decode to verify which items we got (optional, but good for debug)
-                // For this test, simply checking the Array length eventually constitutes success
-            });
-
-            const unsubscribe = createUpdateListener(syncCtx, result.lastSyncedDoc);
-
-            // Poll for convergence
-            const interval = setInterval(() => {
-                const arr = ydoc.getArray('data');
-                console.log(`Updates received: ${arr.length} / ${updatesCount}`);
-
-                if (arr.length === updatesCount) {
-                    clearInterval(interval);
-                    unsubscribe();
-                    resolve();
-                } else if (arr.length > updatesCount) {
-                    clearInterval(interval);
-                    unsubscribe();
-                    reject(new Error(`Received too many updates? ${arr.length}`));
-                }
-            }, 500);
-
-            // Timeout if we miss updates (The failure mode)
-            setTimeout(() => {
-                clearInterval(interval);
-                unsubscribe();
-                const arr = ydoc.getArray('data');
-                if (arr.length < updatesCount) {
-                    reject(new Error(`Timed out! Missing updates. Received ${arr.length} of ${updatesCount}. Likely simulated the Sync Gap bug.`));
-                } else {
-                    resolve(); // Should have been caught by interval, but just in case
-                }
-            }, 30000);
-        });
+        const unsubscribe = createUpdateListener(syncCtx, result.lastSyncedDoc);
+        try {
+            await waitForConditionEquals(
+                () => ydoc.getArray('data').length,
+                updatesCount,
+                { timeout: 30000, message: 'Missing updates: likely the Sync Gap bug' }
+            );
+        } finally {
+            unsubscribe();
+        }
     }, 35000);
 
     it('should handle non-null cursor correctly', async () => {
@@ -185,33 +159,18 @@ describe('Sync Gap Race Condition', () => {
         }
 
         // 5. Listen with cursor
-        return new Promise<void>((resolve, reject) => {
-            const unsubscribe = createUpdateListener(syncCtx, mockSyncResult.lastSyncedDoc); // Pass the cursor (Doc #9)
-
-            const interval = setInterval(() => {
-                const arr = ydoc.getArray('data');
-                // We expect 5 items (indices 10-14). 
-                // The first 10 were "synced" (but not applied to local doc in this test setup, 
-                // we ONLY care that the listener picks up the NEW ones).
-
-                if (arr.length === 5) {
-                    clearInterval(interval);
-                    unsubscribe();
-                    resolve();
-                }
-            }, 200);
-
-            setTimeout(() => {
-                clearInterval(interval);
-                unsubscribe();
-                const arr = ydoc.getArray('data');
-                if (arr.length !== 5) {
-                    reject(new Error(`Failed to pick up updates after cursor. Got ${arr.length}, expected 5.`));
-                } else {
-                    resolve();
-                }
-            }, 30000);
-        });
-
+        const unsubscribe = createUpdateListener(syncCtx, mockSyncResult.lastSyncedDoc); // Pass the cursor (Doc #9)
+        try {
+            // We expect 5 items (indices 10-14).
+            // The first 10 were "synced" (but not applied to local doc in this test setup,
+            // we ONLY care that the listener picks up the NEW ones).
+            await waitForConditionEquals(
+                () => ydoc.getArray('data').length,
+                5,
+                { timeout: 30000, message: 'Failed to pick up updates after cursor' }
+            );
+        } finally {
+            unsubscribe();
+        }
     });
 });

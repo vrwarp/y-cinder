@@ -27,5 +27,8 @@ if [ -z "$TEST_ARGS" ]; then
   npx firebase emulators:exec --project demo-test-project "npx vitest run --no-file-parallelism --test-timeout=60000 --exclude 'debugger/**/*' --shard=3/3" || exit 1
 else
   echo "Running specific tests: $TEST_ARGS"
-  npx firebase emulators:exec --project demo-test-project "npx vitest run --no-file-parallelism --test-timeout=60000 --exclude 'debugger/**/*' $TEST_ARGS"
+  # emulators:exec hands the command to another shell, so quote each argument
+  # again or `-t "two words"` arrives as a filter plus a stray file pattern
+  QUOTED_ARGS=$(printf '%q ' "$@")
+  npx firebase emulators:exec --project demo-test-project "npx vitest run --no-file-parallelism --test-timeout=60000 --exclude 'debugger/**/*' $QUOTED_ARGS"
 fi

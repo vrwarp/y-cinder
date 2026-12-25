@@ -367,6 +367,7 @@ describe('worker path', () => {
         const second = mod.mergeUpdatesAsync([makeUpdate(2, 1)]);
 
         await vi.waitFor(() => { expect(FakeWorker.latest().posted).toHaveLength(2); });
+        FakeWorker.latest().onmessage?.({ data: { type: 'ready' } });
         FakeWorker.latest().onerror?.({ message: 'boom' });
 
         await expect(first).rejects.toThrow('Worker crashed');
@@ -423,6 +424,7 @@ describe('worker path', () => {
 
         const worker = FakeWorker.latest();
 
+        worker.onmessage?.({ data: { type: 'ready' } });
         worker.onerror?.({ message: 'boom' });
 
         await expect(promise).rejects.toThrow('Worker crashed');

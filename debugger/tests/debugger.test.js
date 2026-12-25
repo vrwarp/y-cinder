@@ -4,8 +4,7 @@ import { execSync } from 'child_process';
 test.describe('y-cinder Debugger', () => {
 
   test.beforeAll(async () => {
-    // Wait for the emulator to be ready
-    await new Promise(r => setTimeout(r, 10000));
+    // Playwright's webServer config already waits for the emulator to answer.
     try {
         execSync('node populate.mjs');
     } catch (e) {

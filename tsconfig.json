@@ -12,11 +12,12 @@
     "declaration": true,
     "emitDeclarationOnly": false,
     "outDir": "dist",
-    "declarationMap": true,
+    // No declaration maps: they point into src/, which is not published
+    "declarationMap": false,
     "strict": false,
     "esModuleInterop": true,
     "moduleResolution": "Node",
-    "target": "ES6",
+    "target": "ES2017",
     "skipLibCheck": true
   },
 }

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import * as Y from 'yjs';
 import { getUint8Array, sanitizeYjsTypes } from '../utils/yjs-utils';
 import { PendingStructsBanner } from './PendingStructsBanner';
@@ -6,7 +6,12 @@ import { PendingStructsBanner } from './PendingStructsBanner';
 /** Structs shown initially, and added per "Load Next" click. */
 const STRUCT_PAGE_SIZE = 250;
 
-export const DataCardItem = ({ data, renderData, theme, preStyle }: any) => {
+const shallowEqual = (a: any, b: any) =>
+    a === b || (!!a && !!b
+        && Object.keys(a).length === Object.keys(b).length
+        && Object.keys(a).every(key => a[key] === b[key]));
+
+const DataCardItemView = ({ data, renderData, theme, preStyle }: any) => {
     const [showRaw, setShowRaw] = useState(false);
     const [structLimit, setStructLimit] = useState(STRUCT_PAGE_SIZE);
 
@@ -24,16 +29,19 @@ export const DataCardItem = ({ data, renderData, theme, preStyle }: any) => {
     const clientIDs = data.clientIDs ? data.clientIDs.join(', ') : '';
     const clientClocks = data.clientClocks ? data.clientClocks.join(', ') : '';
 
-    let yjsBytes = 0;
-    let structCount = 0;
-    const uint8Arr = getUint8Array(data.update || data.segment || data.content);
-    if (uint8Arr) {
-        yjsBytes = uint8Arr.length;
-        try {
-            const decoded = Y.decodeUpdate(uint8Arr);
-            structCount = decoded.structs.length;
-        } catch (e) { }
-    }
+    // Only the two numbers are kept: getUint8Array may return a copy of the
+    // blob, which the click handlers below would otherwise hold on to.
+    const blob = data.update || data.segment || data.content;
+    const { hasBinary, yjsBytes, structCount } = useMemo(() => {
+        const bytes = getUint8Array(blob);
+        let count = 0;
+        if (bytes) {
+            try {
+                count = Y.decodeUpdate(bytes).structs.length;
+            } catch (e) { }
+        }
+        return { hasBinary: !!bytes, yjsBytes: bytes ? bytes.length : 0, structCount: count };
+    }, [blob]);
 
     const hasGridData = createdAt || clientIDs || yjsBytes > 0;
 
@@ -118,11 +126,11 @@ export const DataCardItem = ({ data, renderData, theme, preStyle }: any) => {
                     ⬇ Download JSON
                 </button>
 
-                {uint8Arr && (
+                {hasBinary && (
                     <button
                         onClick={() => {
-                            const blob = new Blob([uint8Arr], { type: 'application/octet-stream' });
-                            const url = URL.createObjectURL(blob);
+                            const file = new Blob([getUint8Array(blob)!], { type: 'application/octet-stream' });
+                            const url = URL.createObjectURL(file);
                             const a = document.createElement('a');
                             a.href = url;
                             a.download = `update_${data.id || 'data'}.bin`;
@@ -161,3 +169,12 @@ export const DataCardItem = ({ data, renderData, theme, preStyle }: any) => {
         </div>
     );
 };
+
+// The app rebuilds `theme` and `preStyle` on every render, so compare them by
+// value: otherwise each keystroke re-decodes the blob of every card. `data` is
+// compared by identity, as a reload produces new objects.
+export const DataCardItem = React.memo(DataCardItemView, (prev: any, next: any) =>
+    prev.data === next.data
+    && prev.renderData === next.renderData
+    && shallowEqual(prev.theme, next.theme)
+    && shallowEqual(prev.preStyle, next.preStyle));

@@ -51,11 +51,13 @@ export interface MergeOptions {
  * @returns The merged (and possibly GC-rewritten) update
  */
 export function mergeUpdatesCore(updates: Uint8Array[], options?: MergeOptions): Uint8Array {
-    const merged = Y.mergeUpdates(updates);
-    if (!options?.gc) {
-        return merged;
+    if (options?.gc) {
+        const collected = rebuildWithGc(updates, (_doc, result) => result);
+        if (collected !== null) {
+            return collected;
+        }
     }
-    return gcMergedUpdate(merged);
+    return Y.mergeUpdates(updates);
 }
 
 /**
@@ -90,31 +92,23 @@ export interface MergeWithMetaResult {
  * binary).
  */
 export function mergeUpdatesWithMeta(updates: Uint8Array[], options?: MergeOptions): MergeWithMetaResult {
-    const merged = Y.mergeUpdates(updates);
-
     if (options?.gc) {
-        const doc = new Y.Doc({ gc: true });
-        try {
-            Y.applyUpdate(doc, merged);
-            const store = doc.store as unknown as { pendingStructs: unknown; pendingDs: unknown };
-            if (store.pendingStructs === null && store.pendingDs === null) {
-                // Applying cleanly IS structural validation; derive
-                // everything from the live doc.
-                const rebuilt = Y.encodeStateAsUpdate(doc);
-                const result = rebuilt.byteLength <= merged.byteLength ? rebuilt : merged;
-                const stateVector = Y.encodeStateVector(doc);
-                // Diff against the doc's own state: no structs, full DS
-                const dsUpdate = Y.encodeStateAsUpdate(doc, stateVector);
-                return { result, stateVector, dsUpdate };
-            }
-            // Missing dependencies: fall through to lazy walks on the
-            // gap-preserving plain merge.
-        } catch (e) {
-            console.warn('GC rewrite of merged update failed; using plain merge result', e);
-        } finally {
-            doc.destroy();
+        // Applying cleanly IS structural validation; derive everything
+        // from the live doc.
+        const collected = rebuildWithGc(updates, (doc, result) => {
+            const stateVector = Y.encodeStateVector(doc);
+            // Diff against the doc's own state: no structs, full DS
+            const dsUpdate = Y.encodeStateAsUpdate(doc, stateVector);
+            return { result, stateVector, dsUpdate };
+        });
+        if (collected !== null) {
+            return collected;
         }
+        // Missing dependencies: fall through to lazy walks on the
+        // gap-preserving plain merge.
     }
+
+    const merged = Y.mergeUpdates(updates);
 
     // Plain merge (or GC fallback): validate + derive via lazy walks.
     // parseUpdateMeta walks every struct and diffUpdate additionally
@@ -143,6 +137,65 @@ export function mergeUpdatesWithMeta(updates: Uint8Array[], options?: MergeOptio
 }
 
 /**
+ * Merges updates by loading them into a temporary Y.Doc with garbage
+ * collection enabled and re-encoding it.
+ *
+ * The first update (a fold's base snapshot) is applied as it is and only
+ * the others are merged first: a plain merge of all of them would decode
+ * and re-encode the whole document just to decode it again here. Merging
+ * the others keeps an update that arrives ahead of its dependencies from
+ * being queued and re-merged once per update. All of it is one
+ * transaction, so content is collected and structs are merged once, as if
+ * a single merged update had been applied.
+ *
+ * Safety rules:
+ * - If the updates have missing dependencies (Yjs queues them as
+ *   pendingStructs/pendingDs), rebuilding would silently drop the queued
+ *   data, so null is returned.
+ * - If applying fails for any reason, null is returned and the caller's
+ *   plain merge decides what to do with the input.
+ * - The rebuilt update is only preferred when it is not larger than their
+ *   plain merge (re-encoding a document splits every run that was typed
+ *   into). The parts add up to that size but for a few header bytes, or
+ *   to more when they overlap, so the merge itself only runs when the
+ *   rebuilt update exceeds them.
+ *
+ * @param updates - Array of update blobs to merge
+ * @param derive - Computes the return value from the rebuilt doc (destroyed
+ *                 afterwards) and the merged update
+ * @returns What derive returned, or null when rewriting is unsafe
+ */
+function rebuildWithGc<T>(updates: Uint8Array[], derive: (doc: Y.Doc, result: Uint8Array) => T): T | null {
+    const doc = new Y.Doc({ gc: true });
+    try {
+        const parts = updates.length > 2 ? [updates[0], Y.mergeUpdates(updates.slice(1))] : updates;
+        doc.transact(() => parts.forEach(update => Y.applyUpdate(doc, update)));
+
+        // Missing dependencies stay queued on the store and would be
+        // silently dropped by encodeStateAsUpdate — fall back to the
+        // gap-preserving plain merge.
+        const store = doc.store as unknown as { pendingStructs: unknown; pendingDs: unknown };
+        if (store.pendingStructs !== null || store.pendingDs !== null) {
+            return null;
+        }
+
+        let result = Y.encodeStateAsUpdate(doc);
+        if (result.byteLength > parts.reduce((sum, part) => sum + part.byteLength, 0)) {
+            const merged = Y.mergeUpdates(updates);
+            if (merged.byteLength < result.byteLength) {
+                result = merged;
+            }
+        }
+        return derive(doc, result);
+    } catch (e) {
+        console.warn('GC rewrite of merged update failed; using plain merge result', e);
+        return null;
+    } finally {
+        doc.destroy();
+    }
+}
+
+/**
  * Rewrites a merged update through a temporary Y.Doc with garbage
  * collection enabled.
  *
@@ -159,24 +212,5 @@ export function mergeUpdatesWithMeta(updates: Uint8Array[], options?: MergeOptio
  * @returns GC-rewritten update, or the input when rewriting is unsafe
  */
 export function gcMergedUpdate(merged: Uint8Array): Uint8Array {
-    const doc = new Y.Doc({ gc: true });
-    try {
-        Y.applyUpdate(doc, merged);
-
-        // Missing dependencies stay queued on the store and would be
-        // silently dropped by encodeStateAsUpdate — fall back to the
-        // gap-preserving plain merge.
-        const store = doc.store as unknown as { pendingStructs: unknown; pendingDs: unknown };
-        if (store.pendingStructs !== null || store.pendingDs !== null) {
-            return merged;
-        }
-
-        const rebuilt = Y.encodeStateAsUpdate(doc);
-        return rebuilt.byteLength <= merged.byteLength ? rebuilt : merged;
-    } catch (e) {
-        console.warn('GC rewrite of merged update failed; using plain merge result', e);
-        return merged;
-    } finally {
-        doc.destroy();
-    }
+    return rebuildWithGc([merged], (_doc, result) => result) ?? merged;
 }

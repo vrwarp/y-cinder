@@ -10,6 +10,7 @@
  */
 import * as Y from 'yjs';
 import { fromBase64 } from 'lib0/buffer';
+import { decodeDeleteSet } from './update-metadata';
 
 /**
  * Whether the local state vector covers a remote one encoded as base64.
@@ -104,7 +105,9 @@ export function localCoversPendingDoc(
  */
 export function localCoversDeletions(ydoc: Y.Doc, blob: Uint8Array): boolean {
     try {
-        const { ds } = Y.decodeUpdate(blob);
+        // Only the delete-set matters: read it past the structs, which a
+        // decode of the whole blob would materialize.
+        const ds = decodeDeleteSet(blob);
 
         for (const [client, deletions] of ds.clients) {
             const structs = ydoc.store.clients.get(client);

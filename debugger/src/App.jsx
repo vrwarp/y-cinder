@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { initializeApp, getApps, deleteApp } from 'firebase/app';
 import { getFirestore, doc, getDoc, collection, getDocs, connectFirestoreEmulator } from 'firebase/firestore';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from 'firebase/auth';
@@ -10,6 +10,14 @@ import { parseFirebaseConfig } from './utils/config-parser';
 import { DataCardItem } from './components/DataCardItem';
 import { computeCompactedState } from './utils/compaction-utils';
 import { PendingStructsBanner } from './components/PendingStructsBanner';
+
+const DOWNLOAD_CONCURRENCY = 8;
+
+// Oldest first, by a Firestore Timestamp field
+const byTime = (field) => (a, b) =>
+  (a[field]?.seconds || 0) - (b[field]?.seconds || 0) || (a[field]?.nanoseconds || 0) - (b[field]?.nanoseconds || 0);
+
+const NO_COMPACTION = { source: null, data: null, error: null };
 
 function App() {
   const [docPath, setDocPath] = useState(import.meta.env.VITE_DEFAULT_DOC_PATH || 'test/doc1');
@@ -29,13 +37,14 @@ function App() {
   const [baseDoc, setBaseDoc] = useState(null);
   const [updates, setUpdates] = useState([]);
   const [history, setHistory] = useState([]);
-  const [combinedDocData, setCombinedDocData] = useState(null);
   const [selectedUpdateIds, setSelectedUpdateIds] = useState(new Set());
   const [useBaseDoc, setUseBaseDoc] = useState(true);
   const [corruptedIds, setCorruptedIds] = useState(new Map()); // id -> error message
 
-  const [compactedDocData, setCompactedDocData] = useState(null);
-  const [compactionError, setCompactionError] = useState(null);
+  // Result of the last compaction test, tagged with the combined state it ran on
+  const [compaction, setCompaction] = useState(NO_COMPACTION);
+  // Bumped when a new compaction starts
+  const compactionRun = useRef(0);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -101,10 +110,14 @@ function App() {
           setUser(u);
         });
 
-        return () => unsubscribe();
+        return () => {
+          unsubscribe();
+          deleteApp(app).catch(console.error);
+        };
       } else {
         setAuthInstance(null);
         setUser(null);
+        return () => { deleteApp(app).catch(console.error); };
       }
     } catch (err) {
       console.error("Firebase init error:", err);
@@ -144,11 +157,45 @@ function App() {
     setLoading(true);
     setError(null);
     const newCorrupted = new Map();
+    let offloaded = [];
     try {
+      // Same order as the provider's initial sync: compaction moves data from
+      // updates to history to the main document, so any other order can miss
+      // data that a concurrent compaction moves between two reads.
+      const updatesRef = collection(db, `${docPath}/updates`);
+      const updatesSnap = await getDocs(updatesRef);
+      const updatesList = updatesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+
+      // Offloaded payloads download alongside the remaining reads, a few at a
+      // time: a backlog can hold thousands of them
+      offloaded = storage ? updatesList.filter(u => u.updateStoragePath && !u.update) : [];
+      const downloadNext = async () => {
+        for (let u = offloaded.pop(); u; u = offloaded.pop()) {
+          try {
+            const sRef = storageRef(storage, u.updateStoragePath);
+            const buffer = await getBytes(sRef);
+            u.update = new Uint8Array(buffer);
+          } catch (e) {
+            console.error(`Failed to load update ${u.id} from storage`, e);
+            newCorrupted.set(u.id, "Failed to load update from storage: " + e.message);
+          }
+        }
+      };
+      const downloads = Promise.all(Array.from({ length: DOWNLOAD_CONCURRENCY }, downloadNext));
+
+      const historyRef = collection(db, `${docPath}/history`);
+      const historySnap = await getDocs(historyRef);
+      const historyList = historySnap.docs.map(d => ({ id: d.id, ...d.data() }));
+      // Validate each history segment
+      historyList.forEach(h => {
+        const err = validateBlob(h.segment);
+        if (err) newCorrupted.set(h.id, err);
+      });
+
       const docRef = doc(db, docPath);
       const docSnap = await getDoc(docRef);
-      if (docSnap.exists()) {
-        const data = docSnap.data();
+      const data = docSnap.exists() ? docSnap.data() : null;
+      if (data) {
 
         // Fetch from Cloud Storage if configured
         if (data.snapshotStoragePath && storage) {
@@ -162,36 +209,14 @@ function App() {
           }
         }
 
-        setBaseDoc(data);
         // Validate base snapshot
         if (data.content) {
           const err = validateBlob(data.content);
           if (err) newCorrupted.set('__base__', err);
         }
-      } else {
-        setBaseDoc(null);
       }
 
-      const updatesRef = collection(db, `${docPath}/updates`);
-      const updatesSnap = await getDocs(updatesRef);
-      const updatesList = updatesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-
-      if (storage) {
-        await Promise.all(updatesList.map(async (u) => {
-          if (u.updateStoragePath && !u.update) {
-            try {
-              const sRef = storageRef(storage, u.updateStoragePath);
-              const buffer = await getBytes(sRef);
-              u.update = new Uint8Array(buffer);
-            } catch (e) {
-              console.error(`Failed to load update ${u.id} from storage`, e);
-              newCorrupted.set(u.id, "Failed to load update from storage: " + e.message);
-            }
-          }
-        }));
-      }
-
-      setUpdates(updatesList);
+      await downloads;
       // Validate each update
       updatesList.forEach(u => {
         if (!newCorrupted.has(u.id)) {
@@ -199,21 +224,16 @@ function App() {
           if (err) newCorrupted.set(u.id, err);
         }
       });
+      // Publish everything at once: state set between reads renders (and
+      // merges) a mix of this document and the previously loaded one
+      setBaseDoc(data);
+      setUpdates(updatesList);
       // Select only non-corrupted updates by default
       setSelectedUpdateIds(new Set(updatesList.filter(u => !newCorrupted.has(u.id)).map(u => u.id)));
-
-      const historyRef = collection(db, `${docPath}/history`);
-      const historySnap = await getDocs(historyRef);
-      const historyList = historySnap.docs.map(d => ({ id: d.id, ...d.data() }));
       setHistory(historyList);
-      // Validate each history segment
-      historyList.forEach(h => {
-        const err = validateBlob(h.segment);
-        if (err) newCorrupted.set(h.id, err);
-      });
-
       setCorruptedIds(newCorrupted);
     } catch (e) {
+      offloaded.length = 0; // nothing will show them: start no more downloads
       console.error(e);
       setError(e.message);
     } finally {
@@ -221,10 +241,11 @@ function App() {
     }
   };
 
-  useEffect(() => {
+  // Derived during render: going through state would render the whole page
+  // twice per change, first with the previous combined result
+  const combinedDocData = useMemo(() => {
     if (!baseDoc && history.length === 0 && updates.length === 0) {
-      setCombinedDocData(null);
-      return;
+      return null;
     }
 
     const ydoc = new Y.Doc();
@@ -240,19 +261,24 @@ function App() {
     };
 
     if (useBaseDoc && baseDoc && baseDoc.content) applyUpdateData(baseDoc.content);
-    history.forEach(h => applyUpdateData(h.segment));
-    updates.forEach(u => {
+    // Documents arrive in ID order, which is random. Applied that way most
+    // updates wait as pending structs, which Yjs re-merges again and again
+    [...history].sort(byTime('startTime')).forEach(h => applyUpdateData(h.segment));
+    [...updates].sort(byTime('createdAt')).forEach(u => {
       if (selectedUpdateIds.has(u.id)) {
         applyUpdateData(u.update);
       }
     });
 
-    setCombinedDocData(extractYDocState(ydoc));
-
-    // Clear compaction when source data changes
-    setCompactedDocData(null);
-    setCompactionError(null);
+    return extractYDocState(ydoc);
   }, [baseDoc, history, updates, selectedUpdateIds, useBaseDoc]);
+
+  // Release a result for other source data: it holds two document states. The
+  // update happens during render, so the old result is never shown
+  if (compaction.source && compaction.source !== combinedDocData) setCompaction(NO_COMPACTION);
+  const current = compaction.source === combinedDocData ? compaction : null;
+  const compactedDocData = current?.data ?? null;
+  const compactionError = current?.error ?? null;
 
   const toggleUpdateSelection = (id) => {
     const newSet = new Set(selectedUpdateIds);
@@ -264,17 +290,18 @@ function App() {
     setSelectedUpdateIds(newSet);
   };
 
+  // Corrupted updates cannot be selected: their checkboxes are disabled
+  const selectableIds = updates.filter(u => !corruptedIds.has(u.id)).map(u => u.id);
+  const allSelected = selectableIds.length > 0 && selectedUpdateIds.size === selectableIds.length;
   const toggleAllUpdates = () => {
-    if (selectedUpdateIds.size === updates.length) {
-      setSelectedUpdateIds(new Set());
-    } else {
-      setSelectedUpdateIds(new Set(updates.map(u => u.id)));
-    }
+    setSelectedUpdateIds(new Set(allSelected ? [] : selectableIds));
   };
 
   const handleTestCompaction = async () => {
+    const run = ++compactionRun.current;
+    const source = combinedDocData;
     try {
-      setCompactionError(null);
+      setCompaction(c => ({ ...c, error: null }));
       const compactedState = await computeCompactedState({
         useBaseDoc,
         baseDoc,
@@ -282,11 +309,12 @@ function App() {
         updates,
         selectedUpdateIds
       });
-      setCompactedDocData(compactedState);
+      if (run !== compactionRun.current) return;
+      setCompaction({ source, data: compactedState, error: null });
     } catch (err) {
       console.error("Compaction failed:", err);
-      setCompactionError(err.message || 'Failed to compact updates');
-      setCompactedDocData(null);
+      if (run !== compactionRun.current) return;
+      setCompaction({ source, data: null, error: err.message || 'Failed to compact updates' });
     }
   };
 
@@ -349,10 +377,16 @@ function App() {
     color: '#334155'
   };
 
-  let isMatch = null;
-  if (combinedDocData && compactedDocData) {
-    isMatch = JSON.stringify(combinedDocData) === JSON.stringify(compactedDocData);
-  }
+  // These scale with the document, so compute them only when the states change.
+  const isMatch = React.useMemo(() => (
+    combinedDocData && compactedDocData
+      ? stableStringify(combinedDocData) === stableStringify(compactedDocData)
+      : null
+  ), [combinedDocData, compactedDocData]);
+  const combinedJson = React.useMemo(
+    () => combinedDocData && JSON.stringify(combinedDocData, null, 2), [combinedDocData]);
+  const compactedJson = React.useMemo(
+    () => compactedDocData && JSON.stringify(compactedDocData, null, 2), [compactedDocData]);
 
   return (
     <div style={{ background: theme.bg, minHeight: '100vh', color: theme.text, fontFamily: 'system-ui, -apple-system, sans-serif' }}>
@@ -499,7 +533,7 @@ function App() {
                         ⚠ {corruptedIds.get('__base__')}
                       </div>
                     )}
-                    <DataCardItem data={baseDoc} renderData={formatDataForDisplay} theme={theme} preStyle={preStyle} />
+                    <DataCard data={baseDoc} renderData={formatDataForDisplay} theme={theme} preStyle={preStyle} />
                   </>
                 ) : (
                   <div style={{ padding: '20px', textAlign: 'center', color: theme.textMuted, fontSize: '14px', background: '#f9fafb', borderRadius: '4px' }}>Not loaded or not found</div>
@@ -533,7 +567,7 @@ function App() {
                         {corruptedIds.get(h.id)}
                       </div>
                     )}
-                    <DataCardItem data={h} renderData={formatDataForDisplay} theme={theme} preStyle={preStyle} />
+                    <DataCard data={h} renderData={formatDataForDisplay} theme={theme} preStyle={preStyle} />
                   </div>
                 )) : (
                   <div style={{ padding: '20px', textAlign: 'center', color: theme.textMuted, fontSize: '14px', background: '#f9fafb', borderRadius: '4px' }}>No history segments</div>
@@ -551,7 +585,7 @@ function App() {
                   </h2>
                   {updates.length > 0 && (
                     <button onClick={toggleAllUpdates} style={{ background: 'transparent', border: `1px solid ${theme.border}`, padding: '4px 8px', borderRadius: '4px', fontSize: '12px', cursor: 'pointer' }}>
-                      {selectedUpdateIds.size === updates.length ? 'Deselect All' : 'Select All'}
+                      {allSelected ? 'Deselect All' : 'Select All'}
                     </button>
                   )}
                 </div>
@@ -579,9 +613,9 @@ function App() {
                     return false;
                   })
                   .sort((a, b) => {
-                    const timeA = a.createdAt?.seconds || 0;
-                    const timeB = b.createdAt?.seconds || 0;
-                    return sortOrder === 'desc' ? timeB - timeA : timeA - timeB;
+                    const diff = (a.createdAt?.seconds || 0) - (b.createdAt?.seconds || 0)
+                      || (a.createdAt?.nanoseconds || 0) - (b.createdAt?.nanoseconds || 0);
+                    return sortOrder === 'desc' ? -diff : diff;
                   })
                   .map(u => (
                     <div key={u.id} style={{
@@ -611,7 +645,7 @@ function App() {
                         </div>
                       )}
                       <div style={{ opacity: selectedUpdateIds.has(u.id) && !corruptedIds.has(u.id) ? 1 : 0.6 }}>
-                        <DataCardItem data={u} renderData={formatDataForDisplay} theme={theme} preStyle={preStyle} />
+                        <DataCard data={u} renderData={formatDataForDisplay} theme={theme} preStyle={preStyle} />
                       </div>
                     </div>
                   )) : (
@@ -634,7 +668,7 @@ function App() {
               </div>
               <PendingStructsBanner pendingStructs={combinedDocData?.__pendingStructs} theme={theme} />
               <pre style={{ ...preStyle, background: '#fff', maxHeight: '400px', border: `1px solid ${theme.border}` }}>
-                {combinedDocData ? JSON.stringify(combinedDocData, null, 2) : 'No combined data (load a document first)'}
+                {combinedDocData ? combinedJson : 'No combined data (load a document first)'}
               </pre>
             </div>
 
@@ -666,7 +700,7 @@ function App() {
               </div>
               <PendingStructsBanner pendingStructs={compactedDocData?.__pendingStructs} theme={theme} />
               <pre style={{ ...preStyle, background: '#fff', maxHeight: '400px', border: `1px solid ${theme.border}` }}>
-                {compactedDocData ? JSON.stringify(compactedDocData, null, 2) : 'Click "Test Compaction" to compute'}
+                {compactedDocData ? compactedJson : 'Click "Test Compaction" to compute'}
               </pre>
             </div>
           </div>
@@ -676,5 +710,17 @@ function App() {
     </div>
   );
 }
+
+// A card decodes its Yjs blob on every render. `theme`, `preStyle` and
+// `renderData` never change in value, so only new `data` needs a re-render.
+const DataCard = React.memo(DataCardItem, (prev, next) => prev.data === next.data);
+
+// Yjs key order depends on the order structs were integrated, which differs
+// between sequential and merged application of the same updates.
+const stableStringify = (data) => JSON.stringify(data, (key, value) => (
+  value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)))
+    : value
+));
 
 export default App;

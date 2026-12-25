@@ -11,6 +11,11 @@
  * @module gzip
  */
 
+/** Whether this environment (page and workers alike) can run gzipBlob. */
+export function isGzipAvailable(): boolean {
+    return typeof CompressionStream !== 'undefined' && typeof DecompressionStream !== 'undefined';
+}
+
 /**
  * gzip-compresses a blob for a Cloud Storage upload.
  *
@@ -27,29 +32,47 @@
  *         round-trip
  */
 export async function gzipBlob(blob: Uint8Array): Promise<Uint8Array> {
-    if (typeof CompressionStream === 'undefined' || typeof DecompressionStream === 'undefined') {
+    if (!isGzipAvailable()) {
         throw new Error('Compression Streams API unavailable');
     }
     const compressed = await pipe(blob, new CompressionStream('gzip'));
     if (compressed.byteLength >= blob.byteLength) {
         throw new Error(`gzip does not shrink this blob (${blob.byteLength} -> ${compressed.byteLength} bytes)`);
     }
-    if (!bytesEqual(await pipe(compressed, new DecompressionStream('gzip')), blob)) {
+    if (!await inflatesTo(compressed, blob)) {
         throw new Error('gzip round trip does not reproduce the blob');
     }
     return compressed;
 }
 
-/** Runs `bytes` through a compression or decompression stream. */
-async function pipe(bytes: Uint8Array, transform: CompressionStream | DecompressionStream): Promise<Uint8Array> {
+/** Runs `bytes` through a compression stream. */
+async function pipe(bytes: Uint8Array, transform: CompressionStream): Promise<Uint8Array> {
     const stream = new Blob([bytes]).stream().pipeThrough(transform);
     return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
-function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
-    if (a.byteLength !== b.byteLength) return false;
-    for (let i = 0; i < a.byteLength; i++) {
-        if (a[i] !== b[i]) return false;
+/**
+ * Whether a gzip stream inflates to `expected`. Compares chunk by chunk,
+ * so the check never holds a second copy of the blob.
+ */
+async function inflatesTo(compressed: Uint8Array, expected: Uint8Array): Promise<boolean> {
+    const reader = new Blob([compressed]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+    let offset = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return offset === expected.byteLength;
+        if (!matchesAt(expected, offset, value)) {
+            await reader.cancel();
+            return false;
+        }
+        offset += value.byteLength;
+    }
+}
+
+function matchesAt(bytes: Uint8Array, offset: number, chunk: Uint8Array): boolean {
+    if (offset + chunk.byteLength > bytes.byteLength) return false;
+    for (let i = 0; i < chunk.byteLength; i++) {
+        if (bytes[offset + i] !== chunk[i]) return false;
     }
     return true;
 }

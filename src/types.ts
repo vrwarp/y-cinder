@@ -212,6 +212,12 @@ export const DEFAULTS = {
     /** Minimum time between compaction triggers from a single client's listener */
     COMPACTION_TRIGGER_COOLDOWN_MS: 10_000,
     /**
+     * Shortest pause of the automatic trigger after a cycle that compacted
+     * nothing, usually because another client holds the lock (up to twice
+     * this with jitter). Applies even at REALTIME_LIMIT.
+     */
+    COMPACTION_CONTENDED_PAUSE_MS: 3_000,
+    /**
      * Cap on the automatic-compaction backoff after failures that retrying
      * cannot fix. The first delay is COMPACTION_TRIGGER_COOLDOWN_MS and it
      * doubles per consecutive failure up to this cap (plus jitter).

@@ -56,12 +56,12 @@ describe('Subdocument lazy loading', () => {
         await put(path, Y.encodeStateAsUpdate(parent));
         parent.destroy();
 
-        for (let i = 0; i < SUBDOC_COUNT; i++) {
+        await Promise.all(Array.from({ length: SUBDOC_COUNT }, async (_, i) => {
             const sd = new Y.Doc();
             sd.getText('t').insert(0, `content-${i}`);
             await put(`${path}/subdocs/subg-${i}`, Y.encodeStateAsUpdate(sd));
             sd.destroy();
-        }
+        }));
     }
 
     it('lazy mode defers subdoc sync until load(); eager syncs everything', async () => {

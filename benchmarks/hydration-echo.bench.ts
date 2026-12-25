@@ -34,16 +34,20 @@ const SIZES = [20, 60, 120, 240];
 const ITERATIONS = 7;
 const IDB_ORIGIN = { name: 'y-idb persistence (stand-in)' };
 
-function buildAgedState(sessions: number): Uint8Array {
+/** One state per entry of SIZES (ascending), from a single aging pass. */
+function buildAgedStates(): Uint8Array[] {
     const sim = createSim({ seed: SEED });
     const doc = new Y.Doc();
-    for (let s = 0; s < sessions; s++) {
-        doc.clientID = clientIdForSession(SEED, s);
-        runSession(sim, doc);
-    }
-    const state = Y.encodeStateAsUpdate(doc);
+    let s = 0;
+    const states = SIZES.map((sessions) => {
+        for (; s < sessions; s++) {
+            doc.clientID = clientIdForSession(SEED, s);
+            runSession(sim, doc);
+        }
+        return Y.encodeStateAsUpdate(doc);
+    });
     doc.destroy();
-    return state;
+    return states;
 }
 
 /** The update event a y-idb load emits on a freshly constructed doc. */
@@ -64,8 +68,9 @@ describe('cold-start hydration echo (versicle workload)', () => {
         const echoBytes: number[] = [];
         const peerApplyMs: number[] = [];
 
-        for (const sessions of SIZES) {
-            const state = buildAgedState(sessions);
+        const states = buildAgedStates();
+        for (const [i, sessions] of SIZES.entries()) {
+            const state = states[i];
             const echo = captureHydrationEcho(state);
             echoBytes.push(echo.byteLength);
 

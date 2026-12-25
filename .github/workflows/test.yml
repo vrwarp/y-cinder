@@ -8,9 +8,23 @@ on:
     branches:
       - main
 
+# A new push to a pull request makes the running build of the old one useless.
+# Pushes to main are grouped by commit, so each is tested to the end.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 jobs:
-  test:
+  shard:
+    name: shard ${{ matrix.shard }}/3
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The same three batches `npm test` runs in sequence, side by side, each
+    # with an emulator of its own (see scripts/test.sh)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
 
     steps:
     - name: Checkout code
@@ -35,5 +49,26 @@ jobs:
         distribution: 'temurin'
         java-version: '21'
 
+    # The emulators are Java programs that firebase-tools downloads on first
+    # use. The key follows the lockfile, which pins the version that picks them.
+    - name: Cache Firebase emulators
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/firebase/emulators
+        key: firebase-emulators-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+
     - name: Run tests
-      run: npm run test
+      run: npm run test -- --shard=${{ matrix.shard }}/3
+
+  # One check, named as before, that passes only if every shard did
+  test:
+    needs: shard
+    # Runs even when the run is cancelled, and fails then: branch protection
+    # counts a skipped check as passed
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+    - name: Check the shards
+      run: test "${{ needs.shard.result }}" = success

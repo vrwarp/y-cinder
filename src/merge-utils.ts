@@ -29,7 +29,7 @@
 
 import * as Y from 'yjs';
 import { mergeUpdatesCore, mergeUpdatesWithMeta, MergeOptions, MergeWithMetaResult } from './merge-core';
-import { gzipBlob } from './gzip';
+import { gzipBlob, isGzipAvailable } from './gzip';
 import { MERGE_WORKER_CODE } from './generated/merge-worker-blob';
 
 export type { MergeOptions, MergeWithMetaResult } from './merge-core';
@@ -43,15 +43,22 @@ interface WorkerResponse {
 
 // Worker instance (lazily initialized, singleton)
 let mergeWorker: Worker | null = null;
-// Object URL the worker was created from; revoked once the worker is gone
+// Object URL the worker was created from; revoked once the worker has
+// loaded its script, or is gone
 let workerUrl: string | null = null;
 let workerInitialized = false;
+// Whether the current worker has loaded its script and started
+let workerReady = false;
 let workerSupported = true; // Assume supported until proven otherwise
+// Shuts the worker down after WORKER_IDLE_MS without a request
+let idleTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Pending merge requests
 const pendingRequests = new Map<string, {
     resolve: (response: WorkerResponse) => void;
     reject: (error: Error) => void;
+    /** Answers the request with its main-thread fallback */
+    runLocally: () => void;
     /** Fallback timer — cleared as soon as the worker responds */
     timer: ReturnType<typeof setTimeout>;
 }>();
@@ -69,6 +76,15 @@ const MERGE_TIMEOUT_MS = 30_000;
  * second (~130 ms at 3.3 MB on desktop).
  */
 const DIFF_TIMEOUT_MS = 5_000;
+
+/**
+ * How long the worker may sit without a request before it is shut down.
+ * A page compacts every few minutes at most, and an idle worker keeps its
+ * thread, its own copy of Yjs and the heap its largest merge grew to. The
+ * next request starts a fresh one. Long enough that the requests of one
+ * compaction (merge, gzip, tail merge, with uploads in between) share one.
+ */
+const WORKER_IDLE_MS = 60_000;
 
 /**
  * Generate a unique request ID.
@@ -89,6 +105,38 @@ function revokeWorkerUrl(): void {
     } catch {
         // Nothing to release if the environment cannot revoke it
     }
+}
+
+/** Stops the worker and releases what it holds; initWorker starts a new one. */
+function stopWorker(): void {
+    if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+    }
+    if (mergeWorker) {
+        // An event it already queued must not be taken for its successor's
+        mergeWorker.onmessage = null;
+        mergeWorker.onerror = null;
+        mergeWorker.terminate();
+        mergeWorker = null;
+    }
+    revokeWorkerUrl();
+    workerInitialized = false;
+    workerReady = false;
+}
+
+/** Restarts the idle countdown; it only runs while no request is pending. */
+function scheduleIdleStop(): void {
+    if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+    }
+    if (mergeWorker === null || pendingRequests.size > 0) {
+        return;
+    }
+    idleTimer = setTimeout(stopWorker, WORKER_IDLE_MS);
+    // Don't keep Node.js processes alive just for this timer
+    (idleTimer as any).unref?.();
 }
 
 /**
@@ -120,6 +168,10 @@ function initWorker(): boolean {
             const { id, result, stateVector, dsUpdate, error, type } = event.data;
 
             if (type === 'ready') {
+                // The script is loaded: release the blob holding a second
+                // copy of it instead of keeping it for the worker's life
+                workerReady = true;
+                revokeWorkerUrl();
                 console.debug('Merge worker ready');
                 return;
             }
@@ -132,6 +184,7 @@ function initWorker(): boolean {
 
             pendingRequests.delete(id);
             clearTimeout(pending.timer);
+            scheduleIdleStop();
 
             if (error) {
                 pending.reject(new Error(error));
@@ -147,20 +200,30 @@ function initWorker(): boolean {
         // Handle worker errors
         mergeWorker.onerror = (event) => {
             console.error('Worker error:', event);
-            // Reject all pending requests
-            pendingRequests.forEach((pending) => {
-                clearTimeout(pending.timer);
-                pending.reject(new Error('Worker crashed'));
-            });
+            const requests = [...pendingRequests.values()];
             pendingRequests.clear();
+            const crashed = workerReady;
 
             // Disable worker and fall back to main thread
+            stopWorker();
+            workerInitialized = true;
             workerSupported = false;
-            mergeWorker?.terminate();
-            mergeWorker = null;
-            revokeWorkerUrl();
+
+            requests.forEach((pending) => {
+                clearTimeout(pending.timer);
+                if (crashed) {
+                    // One of these may be what killed it: don't repeat it here
+                    pending.reject(new Error('Worker crashed'));
+                } else {
+                    // The script never ran (a CSP without blob: in worker-src
+                    // reports that here, not from the constructor), so the
+                    // requests are treated like any without a worker
+                    pending.runLocally();
+                }
+            });
         };
 
+        scheduleIdleStop();
         return true;
     } catch (err) {
         console.debug('Failed to create merge worker, using main thread:', err);
@@ -293,7 +356,9 @@ export async function diffUpdateAsync(update: Uint8Array, stateVector: Uint8Arra
  * @throws When the blob must be uploaded raw instead
  */
 export async function gzipBlobAsync(blob: Uint8Array): Promise<Uint8Array> {
-    if (initWorker() && mergeWorker) {
+    // Without the API the worker could only refuse: don't start it or copy
+    // the blob to it for that (gzipBlob below rejects right away)
+    if (isGzipAvailable() && initWorker() && mergeWorker) {
         const response = await postToWorker(
             { updates: [blob], gc: false, meta: false, gzip: true },
             async () => ({ result: await gzipBlob(blob) })
@@ -309,7 +374,7 @@ export async function gzipBlobAsync(blob: Uint8Array): Promise<Uint8Array> {
  *
  * @param message - Request fields (id is added here)
  * @param fallback - Main-thread computation used if the worker does not
- *                   respond in time
+ *                   respond in time or never started
  * @param timeoutMs - How long to wait for the worker (default 30 s)
  */
 function postToWorker(
@@ -319,23 +384,33 @@ function postToWorker(
 ): Promise<WorkerResponse> {
     return new Promise((resolve, reject) => {
         const id = generateRequestId();
+        const runLocally = () => {
+            try {
+                resolve(fallback());
+            } catch (err) {
+                reject(err instanceof Error ? err : new Error(String(err)));
+            }
+        };
 
         // Fallback timeout to prevent hanging; cleared when the worker responds
         const timer = setTimeout(() => {
             if (pendingRequests.has(id)) {
                 pendingRequests.delete(id);
-                console.warn('Worker merge timed out, falling back to main thread');
-                try {
-                    resolve(fallback());
-                } catch (err) {
-                    reject(err instanceof Error ? err : new Error(String(err)));
+                // The worker is hung or still computing this request, which
+                // is about to run here as well. With nothing else pending,
+                // stop it: a later request would only queue behind it.
+                if (pendingRequests.size === 0) {
+                    stopWorker();
                 }
+                console.warn('Worker merge timed out, falling back to main thread');
+                runLocally();
             }
         }, timeoutMs);
         // Don't keep Node.js processes alive just for this fallback timer
         (timer as any).unref?.();
 
-        pendingRequests.set(id, { resolve, reject, timer });
+        pendingRequests.set(id, { resolve, reject, runLocally, timer });
+        scheduleIdleStop();
 
         try {
             // Send updates to worker
@@ -344,6 +419,7 @@ function postToWorker(
         } catch (err) {
             pendingRequests.delete(id);
             clearTimeout(timer);
+            scheduleIdleStop();
             reject(err instanceof Error ? err : new Error(String(err)));
         }
     });
@@ -364,16 +440,11 @@ export function isWorkerMergeAvailable(): boolean {
  * Call this when you're done with merging.
  */
 export function terminateMergeWorker(): void {
-    if (mergeWorker) {
-        mergeWorker.terminate();
-        mergeWorker = null;
-    }
-    revokeWorkerUrl();
+    stopWorker();
     pendingRequests.forEach((pending) => {
         clearTimeout(pending.timer);
         pending.reject(new Error('Merge worker terminated'));
     });
     pendingRequests.clear();
-    workerInitialized = false;
     workerSupported = true; // Reset for potential restart
 }

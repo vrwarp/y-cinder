@@ -3,7 +3,8 @@ import * as Y from 'yjs';
 export const extractYDocState = (doc: Y.Doc): any => {
     const res: any = {};
     for (const [name, type] of doc.share.entries()) {
-        if (type.constructor.name !== 'AbstractType') {
+        // By identity: minification renames classes, so names cannot be matched.
+        if (type.constructor !== Y.AbstractType) {
             try {
                 res[name] = (type as any).toJSON ? (type as any).toJSON() : undefined;
             } catch (e) {
@@ -12,24 +13,19 @@ export const extractYDocState = (doc: Y.Doc): any => {
             continue;
         }
 
+        // Read the type's own item list: scanning the whole store for items
+        // belonging to it costs types x items. Any string or format item makes
+        // it a text, including ones after a deleted or embedded first item.
+        const start = (type as any)._start;
         let isText = false;
-        let isArray = false;
-        let isMap = false;
-        for (const [, items] of doc.store.clients) {
-            for (const item of items) {
-                if (item.parent === type) {
-                    if (item.parentSub !== null) {
-                        isMap = true;
-                    } else if (item.content && (item.content.constructor.name === 'ContentString' || item.content.constructor.name === 'ContentFormat')) {
-                        isText = true;
-                    } else {
-                        isArray = true;
-                    }
-                    break;
-                }
+        for (let item = start; item !== null; item = item.right) {
+            if (item.content instanceof Y.ContentString || item.content instanceof Y.ContentFormat) {
+                isText = true;
+                break;
             }
-            if (isMap || isText || isArray) break;
         }
+        const isArray = !isText && start !== null;
+        const isMap = start === null && (type as any)._map.size > 0;
 
         try {
             if (isMap) res[name] = doc.getMap(name).toJSON();
@@ -60,7 +56,12 @@ export const extractYDocState = (doc: Y.Doc): any => {
         if (pending.update) {
         try {
             // Decode the pending update buffer to get actual structs
-            const pendingDecoded = Y.decodeUpdate((doc.store as any).pendingStructs.update);
+            // Yjs keeps the pending buffer V2-encoded, and the V1 decoder reads
+            // it as empty without throwing. V2 starts with a 0 feature flag,
+            // a non-empty V1 update with its client count.
+            const pendingDecoded = pending.update[0] === 0
+                ? Y.decodeUpdateV2(pending.update)
+                : Y.decodeUpdate(pending.update);
 
             pendingStructsCount = pendingDecoded.structs.length;
 
@@ -153,6 +154,10 @@ export const formatDataForDisplay = (data: any, structLimit = Infinity): string 
                 const required = new Set<string>();
                 const addReq = (id: any) => {
                     if (id && typeof id === 'object' && id.client !== undefined && id.clock !== undefined) {
+                         // Almost every reference stays inside the update; build
+                         // no key for those (hundreds of thousands in a snapshot).
+                         const p = provided.get(id.client);
+                         if (p && id.clock >= p.min && id.clock <= p.max) return;
                          required.add(`${id.client}:${id.clock}`);
                     }
                 };
@@ -162,7 +167,7 @@ export const formatDataForDisplay = (data: any, structLimit = Infinity): string 
                      addReq(s.right);
                      addReq(s.origin);
                      addReq(s.rightOrigin);
-                     if (s.parent && s.parent.constructor && s.parent.constructor.name === 'ID') {
+                     if (s.parent instanceof Y.ID) {
                          addReq(s.parent);
                      }
                 }
@@ -172,11 +177,7 @@ export const formatDataForDisplay = (data: any, structLimit = Infinity): string 
                     const [cStr, timeStr] = req.split(':');
                     const c = Number(cStr);
                     const t = Number(timeStr);
-                    const p = provided.get(c);
-                    // If it's not provided by this update at all, or the required clock is outside the provided range
-                    if (!p || t < p.min || t > p.max) {
-                         externalReqs.push({ client: c, clock: t });
-                    }
+                    externalReqs.push({ client: c, clock: t });
                 }
 
                 const res: any = {

@@ -67,6 +67,9 @@
  * noise (~0.2-0.8 s); in isolation the check right after the snapshot
  * costs 8.1 ms where the apply cost 11.1 ms at 14,400 events.
  *
+ * The tables above are historical. On the current code the run reports no
+ * fingerprint apply (0 calls, 0 ranges) in a warm boot or a fold delivery.
+ *
  * Run with:
  *   npx vitest run --config benchmarks/vitest.config.ts benchmarks/fingerprint-reapply.bench.ts
  */
@@ -158,6 +161,7 @@ import * as Y from 'yjs';
 import { Bytes } from '@firebase/firestore';
 import { toBase64 } from 'lib0/buffer';
 import { performInitialSync, createSnapshotListener, SyncContext } from '../src/sync';
+import { deleteSetContains } from '../src/update-metadata';
 import { createSim, runSession, clientIdForSession, docStructStats } from './versicle-workload';
 import { fmtBytes, fmtMs } from './helpers';
 
@@ -183,23 +187,6 @@ function dsRangeCount(ds: DeleteSet): number {
 /** Inline Firestore bytes as the SDK delivers them (decoded from base64). */
 function inlineBytes(u: Uint8Array): Bytes {
     return Bytes.fromBase64String(toBase64(u));
-}
-
-/**
- * Exact range containment: is every range of `sub` inside a range of `sup`?
- * Both are sorted and merged (as decoded / built from a struct store).
- */
-function dsContained(sub: DeleteSet, sup: DeleteSet): boolean {
-    for (const [client, items] of sub.clients) {
-        const local = sup.clients.get(client);
-        if (!local) return false;
-        let j = 0;
-        for (const { clock, len } of items) {
-            while (j < local.length && local[j].clock + local[j].len <= clock) j++;
-            if (j === local.length || local[j].clock > clock || local[j].clock + local[j].len < clock + len) return false;
-        }
-    }
-    return true;
 }
 
 function ctxFor(doc: Y.Doc): SyncContext {
@@ -268,6 +255,7 @@ describe('delete-set fingerprint re-applied on every start / fold delivery', () 
                 version,
                 epoch: 0,
                 stateVector: toBase64(svBytes),
+                stateVectorContiguous: true,
                 snapshotStoragePath: `snapshots/v${version}`,
                 deleteSet: inlineBytes(fingerprint),
             };
@@ -363,7 +351,7 @@ describe('delete-set fingerprint re-applied on every start / fold delivery', () 
                 const t0 = performance.now();
                 const localDs = Y.createDeleteSetFromStructStore((synced as any).store);
                 const t1 = performance.now();
-                const contained = dsContained(Y.decodeUpdate(fingerprint).ds, localDs);
+                const contained = deleteSetContains(localDs, Y.decodeUpdate(fingerprint).ds);
                 const t2 = performance.now();
                 expect(contained).toBe(true);
                 if (r < 0) continue;
@@ -423,9 +411,8 @@ describe('delete-set fingerprint re-applied on every start / fold delivery', () 
             ].join(' | '));
         }
         const first = rows[0], last = rows[rows.length - 1];
-        console.log(`\nfp apply in boot: ${fmtMs(first.bootFpApplyMs)} -> ${fmtMs(last.bootFpApplyMs)} ` +
-            `(${first.bootFpApplyMs > 0 ? (last.bootFpApplyMs / first.bootFpApplyMs).toFixed(1) : '-'}x for ${(last.events / first.events).toFixed(1)}x events), ` +
-            `${(100 * last.bootFpApplyMs / last.bootMs).toFixed(0)}% of the warm boot at ${last.events} events`);
+        console.log(`\nfp applies per warm boot: ${first.bootFpApplies} -> ${last.bootFpApplies} ` +
+            `for ${(last.events / first.events).toFixed(1)}x events (expected 0: the local doc holds every deletion)`);
         console.log(`warm boot: ${fmtMs(first.bootMs)} -> ${fmtMs(last.bootMs)}; ` +
             `listener delivery/fold: ${fmtMs(first.listenerDeliveryMs)} -> ${fmtMs(last.listenerDeliveryMs)}`);
 

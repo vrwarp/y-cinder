@@ -12,7 +12,7 @@ import { Bytes } from "@firebase/firestore";
 import * as Y from "yjs";
 import { fromBase64 } from "lib0/buffer";
 import { FIREBASE_ORIGINS } from "./types";
-import { extractClockEnds, isUpdateRedundant, deleteSetContains } from "./update-metadata";
+import { extractClockEnds, isUpdateRedundant, deleteSetContains, decodeRunsAndDeletions } from "./update-metadata";
 import { diffUpdateAsync, isWorkerMergeAvailable } from "./merge-utils";
 
 /**
@@ -37,6 +37,18 @@ export interface PendingUpdate {
      * but the server may still reject it.
      */
     unacknowledged?: boolean;
+    /**
+     * The blob's delete-set, kept by buildServerCoverage from the decode it
+     * does anyway: the push guard needs nothing else of the blob (see
+     * collectServerBlobs).
+     */
+    deletions?: ReturnType<typeof Y.decodeUpdate>['ds'];
+    /**
+     * Marks a storage-backed update whose blob was not downloaded because
+     * the doc holds its structs: `data.update` is only its delete-set, and
+     * `data.structRuns` tells which clocks the server holds.
+     */
+    held?: boolean;
 }
 
 /**
@@ -78,12 +90,23 @@ export function blobOf(raw: Bytes | Uint8Array): Uint8Array {
  * a stateVector) are skipped — missing coverage can only cause a redundant
  * (idempotent) push, never data loss.
  *
+ * An item buildServerCoverage already decoded contributes only its
+ * deletions, as a structs-empty update (none at all without deletions):
+ * the push guard would otherwise materialize every struct of the pending
+ * tiers a second time just to read the delete-sets behind them.
+ *
  * @param items - Pending updates collected during initial sync
  * @returns Array of update/segment/content blobs
  */
 export function collectServerBlobs(items: PendingUpdate[]): Uint8Array[] {
     const blobs: Uint8Array[] = [];
     for (const item of items) {
+        if (item.deletions) {
+            if (item.deletions.clients.size > 0) {
+                blobs.push(encodeDeletionsOnly(item.deletions));
+            }
+            continue;
+        }
         const raw = item.type === 'snapshot' ? item.data.content
             : item.type === 'history' ? item.data.segment
                 : item.data.update;
@@ -92,6 +115,68 @@ export function collectServerBlobs(items: PendingUpdate[]): Uint8Array[] {
         }
     }
     return blobs;
+}
+
+/**
+ * Encodes a delete-set as a V1 update without structs: a zero struct count,
+ * then the delete-set exactly as Y.encodeSnapshot writes it ahead of the
+ * snapshot's state vector (empty here: a single zero byte).
+ */
+function encodeDeletionsOnly(ds: ReturnType<typeof Y.decodeUpdate>['ds']): Uint8Array {
+    const snapshot = Y.encodeSnapshot(Y.createSnapshot(ds, new Map()));
+    const update = new Uint8Array(snapshot.byteLength);
+    update.set(snapshot.subarray(0, snapshot.byteLength - 1), 1);
+    return update;
+}
+
+/** Most clock ranges, and delete-set bytes, a pointer describes its blob with. */
+const MAX_DESCRIBED_RUNS = 200;
+const MAX_DESCRIBED_DELETE_SET = 64 * 1024;
+
+/**
+ * Pointer fields that say what a storage-backed update holds, so a client
+ * that already has its structs need not download it at every initial sync
+ * until a compaction takes it (see heldStoredUpdate).
+ *
+ * `clientClocks` cannot do that: they give no range starts, which the push
+ * guard needs to tell what the server holds, and no deletions.
+ *
+ * @param update - The V1 update being offloaded
+ * @returns The fields, or none when the description would be too large
+ */
+export function describeStoredUpdate(update: Uint8Array): { structRuns?: number[]; deleteSet?: Bytes } {
+    try {
+        const structRuns: number[] = [];
+        const ds = decodeRunsAndDeletions(update, (client, from, to) => {
+            const last = structRuns.length - 3;
+            if (last >= 0 && structRuns[last] === client && structRuns[last + 2] === from) {
+                structRuns[last + 2] = to;
+            } else {
+                structRuns.push(client, from, to);
+            }
+        });
+        if (structRuns.length > MAX_DESCRIBED_RUNS * 3) return {};
+        const deleteSet = encodeDeletionsOnly(ds);
+        if (deleteSet.byteLength > MAX_DESCRIBED_DELETE_SET) return {};
+        return { structRuns, deleteSet: Bytes.fromUint8Array(deleteSet) };
+    } catch (e) {
+        console.warn("Failed to describe a storage-backed update", e);
+        return {};
+    }
+}
+
+/**
+ * Whether the local doc holds every struct of a storage-backed update, as
+ * its pointer describes it. The pointer's `deleteSet` then stands in for
+ * the blob: it is all the doc may lack.
+ */
+export function heldStoredUpdate(data: any, ydoc: Y.Doc): boolean {
+    const runs = data.structRuns;
+    if (!Array.isArray(runs) || !data.deleteSet) return false;
+    for (let i = 0; i < runs.length; i += 3) {
+        if (runs[i + 2] > Y.getState(ydoc.store, runs[i])) return false;
+    }
+    return true;
 }
 
 /**
@@ -122,10 +207,11 @@ export function ensureDecodedSV(data: any): Map<number, number> {
 export function localCoversSnapshot(data: any, ydoc: Y.Doc): boolean {
     if (!data.stateVector) return false;
     try {
-        const remoteSV = ensureDecodedSV(data);
-        const localSV = Y.decodeStateVector(Y.encodeStateVector(ydoc));
-        for (const [client, clock] of remoteSV) {
-            if ((localSV.get(client) || 0) < clock) {
+        // Clocks come straight from the store: encoding the local state
+        // vector first costs a sort and a round trip over every client the
+        // doc ever had, even when the first clock already settles it.
+        for (const [client, clock] of ensureDecodedSV(data)) {
+            if (Y.getState(ydoc.store, client) < clock) {
                 return false;
             }
         }
@@ -165,9 +251,8 @@ export function foldTailMayCatchUp(data: any, ydoc: Y.Doc): boolean {
     }
     try {
         const baseClocks = Y.decodeStateVector(fromBase64(data.foldTailBaseClocks));
-        const localSV = Y.decodeStateVector(Y.encodeStateVector(ydoc));
         for (const [client, clock] of ensureDecodedSV(data)) {
-            const localClock = localSV.get(client) || 0;
+            const localClock = Y.getState(ydoc.store, client);
             if (localClock >= clock) continue;
             const baseClock = baseClocks.get(client);
             if (baseClock === undefined || localClock < baseClock) {
@@ -220,6 +305,14 @@ export const SNAPSHOT_DIFF_MIN_OVERLAP = 0.5;
 export const SNAPSHOT_DIFF_MIN_OVERLAP_MAIN_THREAD = 0.75;
 
 /**
+ * Below this size a snapshot is diffed on the main thread even when the
+ * merge worker is available: that takes a millisecond or two, far less
+ * than starting the worker, which a session on a small document often
+ * never needs otherwise.
+ */
+export const SNAPSHOT_DIFF_WORKER_MIN_BYTES = 64 * 1024;
+
+/**
  * Strips from a downloaded snapshot what the local document already holds.
  *
  * A local doc that is behind the snapshot (another device ran a fold since
@@ -254,6 +347,7 @@ export async function diffSnapshotForLocal(content: Uint8Array, data: any, ydoc:
         // At 1 the local doc covers the snapshot: it is skipped as redundant
         if (overlap < SNAPSHOT_DIFF_MIN_OVERLAP || overlap === 1) return content;
         if (overlap < SNAPSHOT_DIFF_MIN_OVERLAP_MAIN_THREAD && !isWorkerMergeAvailable()) return content;
+        if (content.byteLength < SNAPSHOT_DIFF_WORKER_MIN_BYTES) return Y.diffUpdate(content, localSV);
         return await diffUpdateAsync(content, localSV);
     } catch (e) {
         console.warn("Failed to diff snapshot against the local document; applying it whole", e);
@@ -378,9 +472,9 @@ export function contiguousSnapshotCoverage(content: Uint8Array, serverSVMap: Map
  * pre-existing local content.
  *
  * Each update/history blob therefore contributes the [from, to) ranges
- * its structs hold per client (one `Y.decodeUpdate` walk, about the cost
- * of `Y.parseUpdateMeta`, which would report a delta segment merged
- * across a gap as one range), and a range only extends the coverage when
+ * its structs hold per client (one walk that builds no struct;
+ * `Y.parseUpdateMeta` would report a delta segment merged across a gap as
+ * one range), and a range only extends the coverage when
  * it starts within it. The base snapshot counts as [0, sv) and is never
  * parsed — it is O(document) and often not even downloaded; a fold stores
  * as sv only what the snapshot holds contiguously from clock 0 (see
@@ -393,6 +487,14 @@ export function contiguousSnapshotCoverage(content: Uint8Array, serverSVMap: Map
  */
 export function buildServerCoverage(snapshotSVMap: Map<number, number>, items: PendingUpdate[]): Map<number, number> {
     const ranges = new Map<number, [number, number][]>();
+    const addRange = (client: number, from: number, to: number) => {
+        const clientRanges = ranges.get(client);
+        if (clientRanges === undefined) {
+            ranges.set(client, [[from, to]]);
+        } else {
+            clientRanges.push([from, to]);
+        }
+    };
     for (const item of items) {
         // The fingerprint holds no structs; decoding it would only read
         // its O(delete-set) deletions.
@@ -401,35 +503,16 @@ export function buildServerCoverage(snapshotSVMap: Map<number, number>, items: P
             : item.type === 'update' ? item.data.update
                 : null;
         if (!raw) continue;
-        let structs: ReturnType<typeof Y.decodeUpdate>['structs'];
         try {
-            structs = Y.decodeUpdate(blobOf(raw)).structs;
+            item.deletions = decodeRunsAndDeletions(blobOf(raw), addRange);
+            if (item.held) {
+                const runs: number[] = item.data.structRuns;
+                for (let i = 0; i < runs.length; i += 3) addRange(runs[i], runs[i + 1], runs[i + 2]);
+            }
         } catch (e) {
             // A corrupted blob proves no coverage; worst case we push a
             // redundant (idempotent) diff.
             console.warn("Failed to parse server blob clock ranges", e);
-            continue;
-        }
-        // One range per run of contiguous structs: a merged blob (a delta
-        // segment over a gap) marks the clocks it lacks with a Skip, so
-        // its first and last clock do not bound what it holds.
-        let run: [number, number] | null = null;
-        let runClient = 0;
-        for (const struct of structs) {
-            if (struct instanceof Y.Skip) {
-                run = null;
-                continue;
-            }
-            const { client, clock } = struct.id;
-            if (run !== null && client === runClient && clock === run[1]) {
-                run[1] = clock + struct.length;
-                continue;
-            }
-            run = [clock, clock + struct.length];
-            runClient = client;
-            const clientRanges = ranges.get(client) || [];
-            clientRanges.push(run);
-            ranges.set(client, clientRanges);
         }
     }
 
@@ -484,16 +567,16 @@ export function refreshLocalClocks(
  * Re-bases a cached local state vector on the document's real one while
  * structs are parked in pendingStructs.
  *
- * Initial sync and the listeners update their cache incrementally after
- * each apply (see `refreshLocalClocks`) instead of re-encoding the state
- * vector every time. A cached clock only holds once Yjs has integrated the
- * item's structs. When a same-client dependency is missing (a later range
- * ordered before the earlier one), the structs wait in pendingStructs and
- * the real state vector does not move. An inflated cache would then judge
- * the document that fills the gap redundant and skip it, so the gap would
- * never close. While anything is pending, the cache is therefore re-based
- * on the real state vector as a backstop; with nothing pending, every
- * cached clock is integrated and the incremental update stands.
+ * Initial sync updates its cache incrementally after each apply (see
+ * `refreshLocalClocks`) instead of re-encoding the state vector every time.
+ * A cached clock only holds once Yjs has integrated the item's structs. When
+ * a same-client dependency is missing (a later range ordered before the
+ * earlier one), the structs wait in pendingStructs and the real state vector
+ * does not move. An inflated cache would then judge the document that fills
+ * the gap redundant and skip it, so the gap would never close. While anything
+ * is pending, the cache is therefore re-based on the real state vector as a
+ * backstop; with nothing pending, every cached clock is integrated and the
+ * incremental update stands.
  *
  * @param ydoc - Local Yjs document the cache tracks
  * @param localSVMap - Cached local state vector, corrected in place
@@ -502,9 +585,15 @@ export function rebaseIfPending(ydoc: Y.Doc, localSVMap: Map<number, number>): v
     if (ydoc.store.pendingStructs === null) {
         return;
     }
-    localSVMap.clear();
-    for (const [client, clock] of Y.decodeStateVector(Y.encodeStateVector(ydoc))) {
-        localSVMap.set(client, clock);
+    // Runs once per applied item for as long as anything stays parked, so
+    // the clocks are read from the store: encoding the state vector would
+    // sort and serialize every client the document ever had, per item.
+    const clients = ydoc.store.clients;
+    for (const client of localSVMap.keys()) {
+        if (!clients.has(client)) localSVMap.delete(client);
+    }
+    for (const client of clients.keys()) {
+        localSVMap.set(client, Y.getState(ydoc.store, client));
     }
 }
 
@@ -515,10 +604,10 @@ export function rebaseIfPending(ydoc: Y.Doc, localSVMap: Map<number, number>): v
  * P1.3 FIX: Now handles history segments with stateVector field.
  * 
  * @param item - The pending update to check
- * @param localSVMap - Local document's state vector
+ * @param localSVMap - Local document's state vector, or a lookup of its clocks
  * @returns true if local document already has all data from this item
  */
-export function isItemRedundant(item: PendingUpdate, localSVMap: Map<number, number>): boolean {
+export function isItemRedundant(item: PendingUpdate, localSVMap: Pick<Map<number, number>, 'get'>): boolean {
     if (item.type === 'snapshot' && item.data.stateVector) {
         const map = ensureDecodedSV(item.data);
         for (const [client, clock] of map) {
@@ -589,6 +678,38 @@ export function fingerprintIsRedundant(
     try {
         const { structs, ds } = Y.decodeUpdate(fingerprint);
         return structs.length === 0 && deleteSetContains(localDs, ds);
+    } catch (e) {
+        return false;
+    }
+}
+
+/**
+ * The same verdict as {@link fingerprintIsRedundant}, for a caller with no
+ * other use for the local delete-set: the fingerprint's ranges are looked
+ * up in the struct store directly. Building the delete-set first visits
+ * every struct of the document and allocates every deleted range, even
+ * when the first range already shows that the apply is needed.
+ *
+ * @param fingerprint - The fingerprint update blob
+ * @param ydoc - The local Yjs document
+ * @returns true only when the apply is provably a no-op
+ */
+export function docHoldsFingerprint(fingerprint: Uint8Array, ydoc: Y.Doc): boolean {
+    try {
+        const { structs, ds } = Y.decodeUpdate(fingerprint);
+        if (structs.length > 0) return false;
+        for (const [client, ranges] of ds.clients) {
+            const held = ydoc.store.clients.get(client);
+            const state = Y.getState(ydoc.store, client);
+            for (const { clock, len } of ranges) {
+                const end = clock + len;
+                if (held === undefined || end > state) return false;
+                for (let i = Y.findIndexSS(held, clock); i < held.length && held[i].id.clock < end; i++) {
+                    if (!held[i].deleted) return false;
+                }
+            }
+        }
+        return true;
     } catch (e) {
         return false;
     }

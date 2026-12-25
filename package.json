@@ -4,6 +4,9 @@
   "description": "A firebase (firestore) provider for Yjs",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "sideEffects": [
+    "./dist/merge-worker.js"
+  ],
   "files": [
     "dist"
   ],

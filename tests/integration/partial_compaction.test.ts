@@ -4,15 +4,12 @@
  * Tests that partial failures in compaction don't cause data duplication.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import { FireProvider } from '../../src/provider';
 import * as Y from 'yjs';
 import { seedFromString, getStableDate } from '../unit/prng';
 import { waitForConditionTruthy, waitForConditionEquals } from '../utils/wait';
-import { initializeApp } from '@firebase/app';
 import {
-    getFirestore,
-    connectFirestoreEmulator,
     collection,
     doc,
     getDocs,
@@ -20,13 +17,8 @@ import {
     addDoc,
     setDoc,
     serverTimestamp,
-    Bytes,
-    terminate
+    Bytes
 } from '@firebase/firestore';
-
-const EMULATOR_HOST = '127.0.0.1';
-const FIRESTORE_PORT = 8080;
-const PROJECT_ID = 'demo-test';
 
 describe('Issue 12: Partial Compaction Failure', () => {
     let app: any;
@@ -41,13 +33,7 @@ describe('Issue 12: Partial Compaction Failure', () => {
         const { app: a, db: d } = await import("../utils/emulator").then(m => m.setupEmulator());
         app = a;
         db = d;
-        db = getFirestore(app);
-        connectFirestoreEmulator(db, EMULATOR_HOST, FIRESTORE_PORT);
         path = `tests/${seed}`;
-    });
-
-    afterEach(async () => {
-        await terminate(db);
     });
 
     it('should not duplicate data if transaction partially fails', { timeout: 30000 }, async () => {

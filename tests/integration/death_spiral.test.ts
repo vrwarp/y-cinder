@@ -43,6 +43,7 @@ describe('FireProvider Death Spiral Repro', () => {
 
         console.log(`Creating ${10} updates of ${updateSize} bytes each...`);
 
+        const seeded: Promise<void>[] = [];
         for (let i = 0; i < 10; i++) {
             const text = 'a'.repeat(updateSize);
             generatorDoc.getText('large').insert(0, text);
@@ -56,12 +57,13 @@ describe('FireProvider Death Spiral Repro', () => {
 
             console.log(`Update ${i}: ${update.byteLength} bytes`);
 
-            await setDoc(doc(collection(db, path, 'updates'), `upd-${i}`), {
+            seeded.push(setDoc(doc(collection(db, path, 'updates'), `upd-${i}`), {
                 update: Bytes.fromUint8Array(update),
                 createdAt: Date.now() + i,
                 createdBy: 'some-other-client'
-            });
+            }));
         }
+        await Promise.all(seeded);
 
         console.log(`Generator doc final length: ${generatorDoc.getText('large').toString().length}`);
 
@@ -72,8 +74,8 @@ describe('FireProvider Death Spiral Repro', () => {
             maxUpdatesThreshold: 1000
         });
 
-        // Give it a moment to sync before manually triggering compaction
-        await new Promise(r => setTimeout(r, 1000));
+        // Sync before manually triggering compaction
+        await waitFor(() => provider.synced, synced => synced, { timeout: 30000 });
 
         // 2. Try to compact. This should offload the >1MB blob to Cloud Storage.
         console.log("Triggering compaction...");
@@ -126,7 +128,7 @@ describe('FireProvider Death Spiral Repro', () => {
                 },
                 {
                     timeout: 30000,
-                    interval: 1000,
+                    interval: 100,
                     message: 'Data integrity check failed'
                 }
             );

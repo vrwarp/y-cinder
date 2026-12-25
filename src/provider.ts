@@ -18,7 +18,6 @@ import {
   persistentLocalCache,
   Firestore,
   Unsubscribe,
-  QueryDocumentSnapshot,
   collection,
   addDoc,
   Bytes,
@@ -36,13 +35,15 @@ import {
 } from "./types";
 import { generateSessionId, calculateBackoff } from "./utils";
 import { extractClockEnds, aggregateClockEnds, updateEndsWithDeletions } from "./update-metadata";
-import { performInitialSync, createUpdateListener, createSnapshotListener, createHistoryListener, SyncContext, SyncResult } from "./sync";
+import { describeStoredUpdate } from "./sync-helpers";
+import { mergeBufferedUpdates, UPDATE_MERGE_GROUP } from "./update-buffer";
+import { performInitialSync, createUpdateListener, createSnapshotListener, createHistoryListener, historyCursor, HistoryCursor, SyncContext, SyncResult } from "./sync";
 import { isClientOfflineError, isLostAckCommit, largeUpdatePath } from "./sync-policy";
 import { compact as performTieredCompaction, CompactionContext, CompactionResult } from "./compaction";
 import { isPersistentCompactionFailure } from "./compaction-policy";
 import { squashDocument, readDocEpoch, SquashResult } from "./squash";
 import { sharedClockOffset } from "./locking";
-import { uploadBlob, restoreMissingBlob, deleteUpdateBlobs, UpdateBlobReclaim } from "./storage-blobs";
+import { uploadBlob, restoreMissingBlob, deleteUpdateBlobs, endReclaimDeferral, UpdateBlobReclaim } from "./storage-blobs";
 import {
   handleSubdocs as handleSubdocsEvent,
   destroyAllSubdocs,
@@ -64,6 +65,39 @@ export type { FireProviderConfig } from "./types";
 
 /** The update buffer, and how many entries it held, when initial sync read the local doc */
 type SyncCapture = { buffer: Uint8Array[]; count: number };
+
+/** A provider's wait for the shared clock offset; `notify` is cleared once it ends */
+type ClockOffsetWaiter = { notify: ((offset?: number) => void) | null };
+
+/**
+ * Reports a shared clock offset to `waiter` once it is measured.
+ *
+ * The measurement outlives the provider: offline it stays pending until the
+ * connection returns, and every callback registered on it stays reachable.
+ * This one references only the waiter (a function of its own, so that it
+ * shares no closure scope with the provider), which drops the provider when
+ * its wait ends.
+ */
+function notifyClockOffset(offset: Promise<number>, waiter: ClockOffsetWaiter): void {
+  void offset.then(value => waiter.notify?.(value));
+}
+
+/** A save's wait for its write; both callbacks are cleared once destroy() abandons it */
+type AckWaiter = { resolve: ((acknowledged: boolean) => void) | null; reject: ((err: unknown) => void) | null };
+
+/**
+ * Reports a write's outcome to `waiter`. References only the waiter, for
+ * the reason given at notifyClockOffset: offline a write stays pending too.
+ */
+function notifyAck(write: Promise<unknown>, waiter: AckWaiter): void {
+  write.then(
+    () => waiter.resolve?.(true),
+    err => {
+      if (waiter.reject) waiter.reject(err);
+      else console.error("Failed to save update to Firestore", err);
+    }
+  );
+}
 
 /**
  * Yjs persistence provider for Firebase Firestore.
@@ -126,6 +160,8 @@ export class FireProvider extends ObservableV2<any> {
    */
   private _compactionFailures = 0;
   private _compactionBackoffUntil = 0;
+  /** When the pause after a cycle that compacted nothing ends (see _recordCompactionResult) */
+  private _contendedUntil = 0;
   /**
    * Blobs of update pointers this provider's compactions or squash
    * deleted, reclaimed by its next compaction, or by destroy() when none
@@ -139,6 +175,12 @@ export class FireProvider extends ObservableV2<any> {
    * update event would be quadratic across editing bursts.
    */
   private _pendingUpdates: Uint8Array[] = [];
+  /**
+   * How many updates handleUpdate added to the end of the buffer since it
+   * last merged some, or since initial sync captured the buffer: entries on
+   * both sides of a SyncCapture's count must never be merged together.
+   */
+  private _unmergedUpdates = 0;
 
   // Configuration
   private readonly maxUpdatesThreshold: number;
@@ -162,7 +204,17 @@ export class FireProvider extends ObservableV2<any> {
   private _unsubscribers: Unsubscribe[] = [];
   // P1.9 FIX: Store history listener separately to pause during compaction
   private _unsubscribeHistory: Unsubscribe | null = null;
-  private _lastHistoryDoc: QueryDocumentSnapshot | null = null;
+  /**
+   * Position of the newest history segment this provider received: the last
+   * one initial sync read, then the last one its history listener delivered.
+   * The listener resumes after it, so a compaction does not re-read (and
+   * re-bill) every segment written since initial sync. Segments are
+   * created only under the compaction lock, so their server start times
+   * follow commit order: none can appear behind this one later.
+   */
+  private _historyCursor: HistoryCursor | null = null;
+  /** The context the current listeners were attached with (set once synced) */
+  private _listenerCtx: SyncContext | null = null;
 
   private _isDestroyed = false;
   /** Whether initial sync has completed and listeners are attached */
@@ -172,12 +224,16 @@ export class FireProvider extends ObservableV2<any> {
    * Measured on the first lock need (see _clockOffset), not before sync.
    */
   private _cachedClockOffset: number | undefined = undefined;
+  /** The wait for the shared clock offset, if any; ended early by destroy() */
+  private _clockOffsetWait: { done: Promise<void>; waiter: ClockOffsetWaiter } | null = null;
   /**
    * P0.5 FIX: The in-flight save operation, if any. Prevents concurrent
    * saves, and lets destroy() wait it out so a final flush is never
    * silently skipped while a save is mid-flight.
    */
   private _inflightSave: Promise<void> | null = null;
+  /** Inline writes awaiting their acknowledgement (see _acknowledged) */
+  private _ackWaiters = new Set<AckWaiter>();
   /** Consecutive save failure counter for circuit breaker */
   private _saveRetryCount = 0;
   /** P1.4 FIX: Sync retry counter for exponential backoff */
@@ -311,6 +367,7 @@ export class FireProvider extends ObservableV2<any> {
 
     // Attach document event handlers
     this.doc.on('update', this.handleUpdate);
+    this.doc.on('afterTransactionCleanup', this.handleTransactionCleanup);
     this.doc.on('subdocs', this.handleSubdocs);
 
     // 'subdocs' fires only when a subdoc is integrated, so subdocs already
@@ -399,12 +456,27 @@ export class FireProvider extends ObservableV2<any> {
    * never uses it: the probe's write ack and read used to add 2 round trips
    * to every launch. The measurement is shared by every provider on the
    * same Firestore instance (see sharedClockOffset).
+   *
+   * @returns Resolves once _cachedClockOffset is set, or on destroy (then
+   *   it may still be undefined): the shared measurement can stay pending
+   *   for hours offline and must not keep a destroyed provider alive.
    */
-  private async _clockOffset(): Promise<number> {
-    if (this._cachedClockOffset === undefined) {
-      this._cachedClockOffset = await sharedClockOffset(this.db, this.path, this.uid);
+  private _clockOffset(): Promise<void> {
+    if (this._cachedClockOffset !== undefined || this._isDestroyed) return Promise.resolve();
+    if (!this._clockOffsetWait) {
+      const waiter: ClockOffsetWaiter = { notify: null };
+      const done = new Promise<void>(resolve => {
+        waiter.notify = (offset) => {
+          waiter.notify = null;
+          this._clockOffsetWait = null;
+          if (offset !== undefined) this._cachedClockOffset = offset;
+          resolve();
+        };
+      });
+      this._clockOffsetWait = { done, waiter };
+      notifyClockOffset(sharedClockOffset(this.db, this.path, this.uid), waiter);
     }
-    return this._cachedClockOffset;
+    return this._clockOffsetWait.done;
   }
 
   /**
@@ -431,6 +503,7 @@ export class FireProvider extends ObservableV2<any> {
       clearTimeout(timerId);
     }
     if (this._cachedClockOffset === undefined) {
+      if (this._isDestroyed) return false;
       console.warn(`Clock skew not measured after ${DEFAULTS.CLOCK_SKEW_PROBE_TIMEOUT_MS}ms (client offline?), skipping the lock`);
       return false;
     }
@@ -476,13 +549,12 @@ export class FireProvider extends ObservableV2<any> {
       beforeSquash,
       minUpdates,
       deferredUpdateBlobs: this._deferredUpdateBlobs,
+      // FIX: Pause history listener during compaction to avoid contention/deadlock in emulator
+      onWorkFound: () => {
+        this._unsubscribeHistory?.();
+        this._unsubscribeHistory = null;
+      },
     };
-
-    // FIX: Pause history listener during compaction to avoid contention/deadlock in emulator
-    if (this._unsubscribeHistory) {
-      this._unsubscribeHistory();
-      this._unsubscribeHistory = null;
-    }
 
     try {
       this._recordCompactionResult(await performTieredCompaction(ctx, attempt));
@@ -494,33 +566,10 @@ export class FireProvider extends ObservableV2<any> {
       // succeeds, and after 'sync-failure' none runs again, so nothing
       // would ever replace or detach a lone history listener.
       if (!this._isDestroyed && !this._epochFenced && this._synced && !this._unsubscribeHistory) {
-        // Use SyncContext to recreate listener
-        // We need to re-construct SyncContext or store it.
-        // Re-constructing is cheap.
-        const syncCtx: SyncContext = {
-          db: this.db,
-          path: this.path,
-          doc: this.doc,
-          uid: this.uid,
-          maxUpdatesThreshold: this.maxUpdatesThreshold,
-          onCompactionNeeded: () => this._compactOnTrigger(),
-          getCompactionBackoffUntil: () => this._compactionBackoffUntil,
-          onCompactionProgress: () => this._endCompactionBackoff(),
-          isDestroyed: () => this._isDestroyed,
-          onListenerError: (error) => this._handleListenerError(error),
-          storage: this.storage,
-          corruptedDocIds: this._corruptedDocIds,
-          onCorruptedDocument: (docId, error) => {
-            this.emit('corrupted-document', [{ docId, error }]);
-          },
-          getEpoch: () => this._epoch,
-          onEpochChanged: (serverEpoch) => this._handleEpochChanged(serverEpoch),
-        };
-
         // We resume listening from the last known checkpoint.
         // If compaction created new segments, they will be picked up now.
         // If we are the ones who created them, we will assume them redundant (correct).
-        this._unsubscribeHistory = createHistoryListener(syncCtx, this._lastHistoryDoc);
+        this._unsubscribeHistory = createHistoryListener(this._listenerCtx!, this._historyCursor);
       }
     }
   }
@@ -533,11 +582,20 @@ export class FireProvider extends ObservableV2<any> {
    * a version race or a transport error leaves the backoff as it was. A
    * counted failure is surfaced: the document's backlog now grows until
    * its cause is fixed, and nothing else would tell the application.
+   *
+   * A cycle that found nothing to do pauses the trigger briefly: another
+   * client holds the lock or has just drained the backlog. At the hard cap
+   * the trigger has no cooldown, so every online client would otherwise
+   * run a lock transaction per delivery while one of them compacts. The
+   * client that does compact is not paused and keeps draining.
    */
   private _recordCompactionResult(result: CompactionResult): void {
     if (result.success) {
       if (result.updatesCompacted > 0 || result.historySegmentsMerged > 0) {
         this._endCompactionBackoff();
+        this._contendedUntil = 0;
+      } else {
+        this._contendedUntil = Date.now() + DEFAULTS.COMPACTION_CONTENDED_PAUSE_MS * (1 + Math.random());
       }
       return;
     }
@@ -678,14 +736,14 @@ export class FireProvider extends ObservableV2<any> {
       this._epoch = result.epoch;
       this._stopSyncing();
 
-      let localState: Uint8Array | null = null;
-      try {
-        localState = Y.encodeStateAsUpdate(this.doc);
-      } catch (e) {
-        console.error('Failed to encode local state for squashed event', e);
-      }
+      // Every pointer merged so far belongs to the old epoch. One that is
+      // re-sent now is deleted unread (see deleteUpdateBlobs), so only the
+      // paths destroy() reclaims are kept, not the merged payloads.
+      this._deferredUpdateBlobs.forEach((blob, i, blobs) => { blobs[i] = { path: blob.path }; });
 
-      this.emit('squashed', [{ epoch: result.epoch, localState }]);
+      if (this._observers.has('squashed')) {
+        this.emit('squashed', [{ epoch: result.epoch, localState: this._encodeLocalState() }]);
+      }
     }
     return result;
   }
@@ -703,18 +761,27 @@ export class FireProvider extends ObservableV2<any> {
     if (this._epochFenced || this._isDestroyed) return;
     this._stopSyncing();
 
-    let localState: Uint8Array | null = null;
-    try {
-      localState = Y.encodeStateAsUpdate(this.doc);
-    } catch (e) {
-      console.error('Failed to encode local state for epoch-changed event', e);
+    if (this._observers.has('epoch-changed')) {
+      this.emit('epoch-changed', [{
+        previousEpoch: this._epoch,
+        epoch: serverEpoch,
+        localState: this._encodeLocalState(),
+      }]);
     }
+  }
 
-    this.emit('epoch-changed', [{
-      previousEpoch: this._epoch,
-      epoch: serverEpoch,
-      localState,
-    }]);
+  /**
+   * The full local state an epoch event carries (null if it cannot be
+   * encoded). O(document) on the main thread: only for an event someone
+   * listens to.
+   */
+  private _encodeLocalState(): Uint8Array | null {
+    try {
+      return Y.encodeStateAsUpdate(this.doc);
+    } catch (e) {
+      console.error('Failed to encode local state for epoch event', e);
+      return null;
+    }
   }
 
   /**
@@ -725,6 +792,14 @@ export class FireProvider extends ObservableV2<any> {
    */
   private _stopSyncing(): void {
     this._epochFenced = true;
+
+    // No local edit is saved from here on (see saveToFirestore), and the
+    // doc itself holds them all: buffering them would retain every edit a
+    // second time until destroy().
+    this.doc.off('update', this.handleUpdate);
+    this.doc.off('afterTransactionCleanup', this.handleTransactionCleanup);
+    this._pendingUpdates = [];
+    this._pendingSince = null;
 
     if (this._debounceTimerId) {
       clearTimeout(this._debounceTimerId);
@@ -770,6 +845,8 @@ export class FireProvider extends ObservableV2<any> {
     // An initial sync waiting for local persistence returns now (it
     // re-checks isDestroyed) instead of when the timeout fires
     this._endLocalReadyWait?.();
+    // Nor does anything keep waiting for the clock offset (see _clockOffset)
+    this._clockOffsetWait?.waiter.notify?.();
 
     // Clear all listeners
     this._unsubscribers.forEach(unsub => unsub());
@@ -782,6 +859,7 @@ export class FireProvider extends ObservableV2<any> {
 
     // Remove document event handlers
     this.doc.off('update', this.handleUpdate);
+    this.doc.off('afterTransactionCleanup', this.handleTransactionCleanup);
     this.doc.off('subdocs', this.handleSubdocs);
 
     // CRITICAL FIX: Remove beforeunload handler
@@ -791,9 +869,13 @@ export class FireProvider extends ObservableV2<any> {
     }
 
     // No compaction follows to reclaim the blobs earlier ones left (see
-    // _deferredUpdateBlobs): in the background, best effort
-    // (deleteUpdateBlobs never rejects).
-    void deleteUpdateBlobs(this.storage, this._deferredUpdateBlobs.splice(0));
+    // _deferredUpdateBlobs): best effort (deleteUpdateBlobs never rejects),
+    // but awaited below, as nothing would ever delete them once a process
+    // that ends after destroy() is gone.
+    const blobsReclaimed = Promise.all([
+      endReclaimDeferral(this._deferredUpdateBlobs),
+      deleteUpdateBlobs(this.storage, this._deferredUpdateBlobs.splice(0)),
+    ]);
 
     // Bound the waits below. A Firestore write resolves only when the
     // server acknowledges it, which never happens while offline (the SDK
@@ -808,8 +890,15 @@ export class FireProvider extends ObservableV2<any> {
     });
 
     try {
-      // Destroy all subdocument providers
-      await destroyAllSubdocs(this.subProviders);
+      // Destroy all subdocument providers. They flush alongside this
+      // provider rather than ahead of it: waiting for their acks first
+      // added a round trip per level, and offline this provider's edits
+      // reached the SDK's queue only at the deadline.
+      const subdocsDestroyed = destroyAllSubdocs(this.subProviders);
+
+      // Called from an 'update' listener, destroy() can run ahead of
+      // handleUpdate for the same event: let it buffer that edit first
+      if (this.doc._transactionCleanups.length > 0) await Promise.resolve();
 
       // Wait out any in-flight save: updates that arrived while it was
       // running are sitting in _pendingUpdates and would otherwise be
@@ -837,11 +926,51 @@ export class FireProvider extends ObservableV2<any> {
           deadline,
         ]);
       }
+
+      await subdocsDestroyed;
+      await Promise.race([blobsReclaimed, deadline]);
     } finally {
       clearTimeout(deadlineTimerId);
     }
 
     super.destroy();
+
+    // The application may keep referencing this provider: drop what only a
+    // running one needs. Updates buffered behind the epoch fence are never
+    // saved.
+    this._historyCursor = null;
+    if (this._epochFenced) this._pendingUpdates = [];
+
+    // Writes the deadline cut off stay in the SDK's queue. Stop waiting for
+    // them: offline that would keep this provider, and the whole document
+    // with it, in memory until the connection returns.
+    for (const waiter of this._ackWaiters) {
+      const { resolve } = waiter;
+      waiter.resolve = waiter.reject = null;
+      resolve?.(false);
+    }
+  }
+
+  /**
+   * Waits for the server to acknowledge a write, or for destroy() to give
+   * up on it.
+   *
+   * @returns Whether it was acknowledged; false once abandoned.
+   * @throws The write's error when it is rejected before that.
+   */
+  private async _acknowledged(write: Promise<unknown>): Promise<boolean> {
+    const waiter: AckWaiter = { resolve: null, reject: null };
+    const settled = new Promise<boolean>((resolve, reject) => {
+      waiter.resolve = resolve;
+      waiter.reject = reject;
+    });
+    this._ackWaiters.add(waiter);
+    notifyAck(write, waiter);
+    try {
+      return await settled;
+    } finally {
+      this._ackWaiters.delete(waiter);
+    }
   }
 
   /**
@@ -907,9 +1036,11 @@ export class FireProvider extends ObservableV2<any> {
       uid: this.uid,
       maxUpdatesThreshold: this.maxUpdatesThreshold,
       onCompactionNeeded: () => this._compactOnTrigger(),
-      getCompactionBackoffUntil: () => this._compactionBackoffUntil,
+      getCompactionBackoffUntil: () => Math.max(this._compactionBackoffUntil, this._contendedUntil),
       onCompactionProgress: () => this._endCompactionBackoff(),
-      isDestroyed: () => this._isDestroyed,
+      // A re-sync the epoch fence overtook ends as on destroy: it would
+      // download for a doc that never syncs again and push its old epoch
+      isDestroyed: () => this._isDestroyed || this._epochFenced,
       // FIX: Wire listener error to event emitter and re-sync
       onListenerError: (error) => this._handleListenerError(error),
       storage: this.storage,
@@ -934,7 +1065,9 @@ export class FireProvider extends ObservableV2<any> {
       // Everything buffered so far is in the doc the push is computed from
       onLocalStateCaptured: () => {
         captured = { buffer: this._pendingUpdates, count: this._pendingUpdates.length };
+        this._unmergedUpdates = 0;
       },
+      onHistoryDelivered: (newest) => { this._historyCursor = historyCursor(newest); },
       localReady: this._localReady,
     };
 
@@ -999,8 +1132,9 @@ export class FireProvider extends ObservableV2<any> {
       this._unsubscribers.push(createSnapshotListener(syncCtx, result.snapshotVersion));
 
       // Store history listener separately so it can be paused during compaction
-      this._lastHistoryDoc = result.lastHistoryDoc;
-      this._unsubscribeHistory = createHistoryListener(syncCtx, result.lastHistoryDoc);
+      this._listenerCtx = syncCtx;
+      this._historyCursor = result.lastHistoryDoc && historyCursor(result.lastHistoryDoc);
+      this._unsubscribeHistory = createHistoryListener(syncCtx, this._historyCursor);
 
       this._listenersAttachedAt = Date.now();
 
@@ -1165,6 +1299,25 @@ export class FireProvider extends ObservableV2<any> {
   }
 
   /**
+   * Keeps handleUpdate attached for local transactions only.
+   *
+   * While anything listens for 'update', Yjs encodes every transaction
+   * for it, right after emitting this event. handleUpdate would have each
+   * remote update, on a cold start the whole document, encoded a second
+   * time on the main thread only to drop it for its origin.
+   */
+  private handleTransactionCleanup = (transaction: Y.Transaction): void => {
+    // Called once more when an earlier listener of this event tore the
+    // provider down: attaching again would never be undone
+    if (this._isDestroyed || this._epochFenced) return;
+    if (isRemoteOrigin(transaction.origin)) {
+      this.doc.off('update', this.handleUpdate);
+    } else {
+      this.doc.on('update', this.handleUpdate);
+    }
+  };
+
+  /**
    * Handles local document updates.
    * Batches updates and triggers debounced save to Firestore.
    */
@@ -1174,15 +1327,38 @@ export class FireProvider extends ObservableV2<any> {
       return;
     }
 
-    // Buffer the update; merging happens once at save time
+    // Buffer the update; the buffer as a whole is merged once at save time
     if (this._pendingUpdates.length === 0) {
       this._pendingSince = Date.now();
     }
     this._pendingUpdates.push(update);
+    if (++this._unmergedUpdates >= UPDATE_MERGE_GROUP) {
+      this._mergeNewestUpdates();
+    }
 
     // Trigger debounced write
     this._scheduleSave();
   };
+
+  /**
+   * Replaces the last UPDATE_MERGE_GROUP buffered updates by their merge.
+   *
+   * No save can take the buffer while another is in flight, and offline
+   * that one stays unacknowledged for hours: kept one by one, every
+   * keystroke would cost an array and its backing store (some 200 bytes
+   * for a character) until the connection returns.
+   */
+  private _mergeNewestUpdates(): void {
+    this._unmergedUpdates = 0;
+    try {
+      const merged = mergeBufferedUpdates(this._pendingUpdates.slice(-UPDATE_MERGE_GROUP));
+      this._pendingUpdates.splice(-UPDATE_MERGE_GROUP, UPDATE_MERGE_GROUP, merged);
+    } catch (err) {
+      // Never throw into the Yjs transaction that emitted the update: it
+      // would leave the doc unusable. The entries just stay separate.
+      console.warn('Failed to merge buffered updates, keeping them separate', err);
+    }
+  }
 
   /**
    * Handles subdocument events.
@@ -1235,11 +1411,19 @@ export class FireProvider extends ObservableV2<any> {
     }
 
     // Start the save operation - browser gives us a small window.
-    // If a save is already in flight, chain a follow-up flush for the
-    // updates that arrived during it.
-    const flush = this._inflightSave
-      ? this._inflightSave.then(() => this.saveToFirestore())
-      : this.saveToFirestore();
+    // If a save is already in flight, write the updates that arrived during
+    // it alongside: its acknowledgement can take longer than the page
+    // lives, and the SDK sends writes in order. A save still uploading has
+    // not issued its write, so the updates must follow it: ahead of it they
+    // would leave a clock gap should the upload never finish.
+    const inflight = this._inflightSave;
+    const flush = !inflight
+      ? this.saveToFirestore()
+      : this._ackWaiters.size > 0
+        // Tracked together: if the user stays, later saves and destroy()
+        // wait for both
+        ? this._trackSave(Promise.all([inflight, this._executeSave()]).then(() => {}))
+        : inflight.then(() => this.saveToFirestore());
 
     flush.catch(err => {
       console.warn('Best-effort save on unload failed:', err);
@@ -1269,7 +1453,8 @@ export class FireProvider extends ObservableV2<any> {
    *                  When omitted, the debounce window applies.
    */
   private _scheduleSave(delayMs?: number): void {
-    if (this._isDestroyed) return;
+    // Behind the epoch fence saveToFirestore() does nothing either
+    if (this._isDestroyed || this._epochFenced) return;
 
     const delay = computeSaveDelay({
       explicitDelayMs: delayMs,
@@ -1320,22 +1505,41 @@ export class FireProvider extends ObservableV2<any> {
     if (this._inflightSave) return this._inflightSave;
     if (this._pendingUpdates.length === 0) return Promise.resolve();
     // Epoch fence: after a squash, old-epoch updates would be ignored by
-    // every other client anyway. The buffered updates stay in memory and
-    // are surfaced through the 'epoch-changed' / 'squashed' payload.
+    // every other client anyway. They stay in the doc, whose full state the
+    // 'epoch-changed' / 'squashed' payload surfaces.
     if (this._epochFenced) return Promise.resolve();
 
-    this._inflightSave = this._executeSave().finally(() => {
-      this._inflightSave = null;
+    return this._trackSave(this._executeSave());
+  }
+
+  /** Makes `save` the in-flight save until it settles or another replaces it */
+  private _trackSave(save: Promise<void>): Promise<void> {
+    const tracked: Promise<void> = save.finally(() => {
+      if (this._inflightSave === tracked) this._inflightSave = null;
     });
-    return this._inflightSave;
+    this._inflightSave = tracked;
+    return tracked;
+  }
+
+  /**
+   * Takes the buffered updates for a save, merged into one.
+   *
+   * Not inlined into _executeSave: an async function keeps its locals
+   * alive while it awaits, so the merged entries (a hydrated document
+   * among them) would stay in memory next to their merge until the server
+   * acknowledges the write, which offline takes until the connection
+   * returns.
+   */
+  private _takePendingUpdates(): Uint8Array {
+    const update = mergeBufferedUpdates(this._pendingUpdates);
+    this._pendingUpdates = [];
+    this._unmergedUpdates = 0;
+    this._pendingSince = null;
+    return update;
   }
 
   private async _executeSave(): Promise<void> {
-    // Take the buffered updates for this save operation
-    const batch = this._pendingUpdates;
-    this._pendingUpdates = [];
-    this._pendingSince = null;
-    const update = batch.length === 1 ? batch[0] : Y.mergeUpdates(batch);
+    const update = this._takePendingUpdates();
 
     // Lazy clock extraction: on large batches (long offline sessions) a
     // full Y.decodeUpdate here would materialize every struct on the main
@@ -1363,6 +1567,7 @@ export class FireProvider extends ObservableV2<any> {
         try {
           await addDoc(collection(this.db, this.path, FIRESTORE_PATHS.UPDATES), {
             ...baseData,
+            ...describeStoredUpdate(update),
             updateStoragePath: storagePath,
           });
         } catch (pointerErr) {
@@ -1386,10 +1591,12 @@ export class FireProvider extends ObservableV2<any> {
         await restoreMissingBlob(this.storage, storagePath, update);
         console.log(`Oversized update (${update.byteLength} bytes) offloaded to Cloud Storage: ${storagePath}`);
       } else {
-        await addDoc(collection(this.db, this.path, FIRESTORE_PATHS.UPDATES), {
+        const acknowledged = await this._acknowledged(addDoc(collection(this.db, this.path, FIRESTORE_PATHS.UPDATES), {
           ...baseData,
           update: Bytes.fromUint8Array(update),
-        });
+        }));
+        // Destroyed: nothing is left to do for the write once it commits
+        if (!acknowledged) return;
       }
 
       // Reset retry counter on success
@@ -1416,12 +1623,15 @@ export class FireProvider extends ObservableV2<any> {
       // client's clock range: every later batch starts past it, so no
       // peer could ever integrate them (they would sit in pendingStructs
       // even though 'saved' fired for them).
+      // Not once epoch-fenced: no save follows, and the doc holds it.
       const hasNewerUpdates = this._pendingUpdates.length > 0;
-      this._pendingUpdates.unshift(update);
-      // Restart the aggregation clock: retries pace themselves via
-      // explicit backoff, the cap only guards the debounce path
-      if (this._pendingSince === null) {
-        this._pendingSince = Date.now();
+      if (!this._epochFenced) {
+        this._pendingUpdates.unshift(update);
+        // Restart the aggregation clock: retries pace themselves via
+        // explicit backoff, the cap only guards the debounce path
+        if (this._pendingSince === null) {
+          this._pendingSince = Date.now();
+        }
       }
 
       // Detect Firestore size-limit error (server-side rejection of an

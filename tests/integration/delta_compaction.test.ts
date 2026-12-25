@@ -17,7 +17,7 @@
  * @file delta_compaction.test.ts
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { FireProvider } from '../../src/provider';
 import * as Y from 'yjs';
 import { collection, getDocs, getDoc, doc } from 'firebase/firestore';
@@ -30,6 +30,13 @@ describe('FireProvider Delta Compaction', () => {
     let db: any;
     let path: string;
     let counter = 0;
+    const live: FireProvider[] = [];
+
+    // Also covers failed tests: a live provider would keep listening and
+    // writing into later ones. destroy() is safe to repeat.
+    afterEach(async () => {
+        await Promise.all(live.splice(0).map(p => p.destroy()));
+    });
 
     beforeEach(async () => {
         const setup = await setupEmulator();
@@ -48,6 +55,7 @@ describe('FireProvider Delta Compaction', () => {
             maxWaitTime: 50,
             historyFoldThreshold: 3,
         });
+        live.push(provider);
         await waitForConditionTruthy(() => provider.synced, { timeout: 30000, message: 'initial sync' });
 
         const map = ydoc.getMap('data');
@@ -89,6 +97,7 @@ describe('FireProvider Delta Compaction', () => {
         // Fresh client must converge from base + segment
         const ydocB = new Y.Doc();
         const providerB = new FireProvider({ firebaseApp: app, ydoc: ydocB, path, maxUpdatesThreshold: 1000 });
+        live.push(providerB);
         await waitForConditionTruthy(
             () => ydocB.getMap('data').get('k4') === 'round1-4',
             { timeout: 30000, message: 'fresh client sees delta-compacted state' }
@@ -119,6 +128,7 @@ describe('FireProvider Delta Compaction', () => {
         // Fresh client converges from the folded snapshot alone
         const ydocC = new Y.Doc();
         const providerC = new FireProvider({ firebaseApp: app, ydoc: ydocC, path, maxUpdatesThreshold: 1000 });
+        live.push(providerC);
         await waitForConditionTruthy(
             () => ydocC.getMap('data').get('k4') === 'round3-4',
             { timeout: 30000, message: 'fresh client sees folded state' }
@@ -141,6 +151,7 @@ describe('FireProvider Delta Compaction', () => {
             maxWaitTime: 50,
             historyFoldThreshold: 1,
         });
+        live.push(provider);
         await waitForConditionTruthy(() => provider.synced, { timeout: 30000, message: 'initial sync' });
 
         const map = ydoc.getMap('data');

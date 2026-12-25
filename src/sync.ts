@@ -48,10 +48,12 @@ import {
     serverTimestamp,
     limit,
     startAfter,
+    documentId,
     QueryDocumentSnapshot,
     DocumentReference,
+    Timestamp,
 } from "@firebase/firestore";
-import { getBytes, ref, deleteObject, FirebaseStorage } from "@firebase/storage";
+import { getBytes, getMetadata, ref, deleteObject, FirebaseStorage } from "@firebase/storage";
 import * as Y from "yjs";
 import {
     FIREBASE_ORIGINS,
@@ -63,6 +65,8 @@ import { extractClockEnds, aggregateClockEnds, updateEndsWithDeletions, isUpdate
 import {
     PendingUpdate,
     collectServerBlobs,
+    describeStoredUpdate,
+    heldStoredUpdate,
     foldTailMayCatchUp,
     localCoversSnapshot,
     processSnapshotMetadata,
@@ -73,6 +77,7 @@ import {
     rebaseIfPending,
     isItemRedundant,
     fingerprintIsRedundant,
+    docHoldsFingerprint,
     transactionChangedDoc,
     applyItem,
     blobOf,
@@ -180,6 +185,12 @@ export interface SyncContext {
      */
     onLocalStateCaptured?: () => void;
     /**
+     * Fired by the history listener after each server delivery, with the
+     * newest segment in it. Every segment up to that one has been
+     * delivered, so a listener attached later can start after it.
+     */
+    onHistoryDelivered?: (newest: QueryDocumentSnapshot) => void;
+    /**
      * Resolves once local persistence has loaded into the doc (bounded by
      * the provider; never rejects — see FireProviderConfig.localReady).
      * Initial sync awaits it after its server reads, before anything
@@ -216,6 +227,7 @@ export interface SyncResult {
      * snapshot listener so its initial delivery — the state initial sync
      * just processed — is skipped instead of re-applying the delete-set
      * fingerprint (an O(delete-set) cost that grows with document age).
+     * Null when that fingerprint could not be downloaded.
      */
     snapshotVersion: number | null;
     /** Server epoch at sync time (0 for documents that never squashed) */
@@ -242,6 +254,62 @@ function requireServerRead(snapshot: { metadata?: { fromCache?: boolean } }): vo
             { code: CLIENT_OFFLINE }
         );
     }
+}
+
+/**
+ * How many storage-backed updates initial sync downloads at a time: the
+ * connections a browser opens per host over HTTP/1.1.
+ */
+const MAX_PARALLEL_DOWNLOADS = 6;
+
+/**
+ * Downloads the payload of every storage-backed update into its item, so
+ * the items keep their order whichever download finishes first.
+ *
+ * An update whose blob is gone keeps no payload: it cannot be applied, and
+ * the steps that follow ignore it.
+ *
+ * One whose structs the doc already holds is not downloaded, only checked
+ * to exist: a pointer without its blob must not count as server coverage,
+ * or no client would push the lost content again.
+ *
+ * @param storage - Firebase Storage instance.
+ * @param items - The update items read so far.
+ * @param ydoc - The local document.
+ * @param isDestroyed - No further download starts once this returns true.
+ * @throws The first download error a later attempt may get past; no further
+ *   download starts after it.
+ */
+async function downloadUpdateBlobs(storage: FirebaseStorage, items: PendingUpdate[], ydoc: Y.Doc, isDestroyed: () => boolean): Promise<void> {
+    const queue = items.filter(({ data }) => data.updateStoragePath && !data.update);
+    let next = 0;
+    const downloadNext = async () => {
+        while (next < queue.length && !isDestroyed()) {
+            const item = queue[next++];
+            const { data } = item;
+            try {
+                if (heldStoredUpdate(data, ydoc)) {
+                    await getMetadata(ref(storage, data.updateStoragePath));
+                    data.update = data.deleteSet;
+                    item.held = true;
+                    continue;
+                }
+                const buffer = await getBytes(ref(storage, data.updateStoragePath));
+                data.update = new Uint8Array(buffer);
+            } catch (storageErr) {
+                console.error(`Failed to download storage-backed update: ${data.updateStoragePath}`, storageErr);
+                // Skipping would still report success and move the listener
+                // cursor past this update, so nothing would ever fetch it
+                // again — propagate so the sync retry logic in provider.ts
+                // handles backoff/retry. Only a blob that is gone is skipped.
+                if (!isPermanentDownloadError(storageErr)) {
+                    next = queue.length;
+                    throw storageErr;
+                }
+            }
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL_DOWNLOADS, queue.length) }, downloadNext));
 }
 
 /**
@@ -285,7 +353,29 @@ function requireServerRead(snapshot: { metadata?: { fromCache?: boolean } }): vo
  * ```
  */
 export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> {
-    const { db, path, doc: ydoc, uid, isDestroyed } = ctx;
+    // Pulled in a call of its own: a push settles only on the server's ack,
+    // which a dropped connection withholds indefinitely, and a suspended
+    // async function keeps every local alive. The server blobs, O(document)
+    // of them, are released before the push starts waiting.
+    const { localDiff, ...result } = await pullServerState(ctx);
+    if (!localDiff) return result;
+    try {
+        await pushLocalDiff(ctx, localDiff, result.epoch);
+        return { ...result, localUpdatesPushed: true };
+    } catch (err) {
+        return failedSync(err);
+    }
+}
+
+/**
+ * Initial sync up to the push: reads the server's data, applies what the
+ * local doc lacks and computes what the server lacks.
+ *
+ * @param ctx - Sync context
+ * @returns The sync result, plus the diff left to push (if any)
+ */
+async function pullServerState(ctx: SyncContext): Promise<SyncResult & { localDiff?: Uint8Array }> {
+    const { db, path, doc: ydoc, isDestroyed } = ctx;
     const BATCH_SIZE = DEFAULTS.SYNC_BATCH_SIZE;
 
     try {
@@ -319,27 +409,11 @@ export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> 
             if (updatesSnap.empty) {
                 hasMoreUpdates = false;
             } else {
-                for (const snap of updatesSnap.docs) {
+                // The getter builds a new array of new snapshots per access
+                const docs = updatesSnap.docs;
+                for (const snap of docs) {
                     const data = snap.data();
                     if (data) {
-                        // Download storage-backed update if present
-                        if (data.updateStoragePath && !data.update) {
-                            try {
-                                const storageRef = ref(ctx.storage, data.updateStoragePath);
-                                const buffer = await getBytes(storageRef);
-                                data.update = new Uint8Array(buffer);
-                            } catch (storageErr) {
-                                console.error(`Failed to download storage-backed update: ${data.updateStoragePath}`, storageErr);
-                                // Skipping would still report success and move the listener
-                                // cursor past this update, so nothing would ever fetch it
-                                // again — propagate so the sync retry logic in provider.ts
-                                // handles backoff/retry. Only a blob that is gone is skipped.
-                                if (!isPermanentDownloadError(storageErr)) {
-                                    throw storageErr;
-                                }
-                                continue; // Skip this update — cannot apply without data
-                            }
-                        }
                         // Metadata is folded into the server state vector
                         // only after the epoch is known (main doc read) —
                         // foreign-epoch documents must not contribute.
@@ -348,16 +422,29 @@ export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> 
                 }
 
                 // FIX: Verify cursor is committed to avoid "Invalid query" with pending serverTimestamp
-                const cursorIndex = pickPaginationCursorIndex(updatesSnap.docs);
+                const cursorIndex = pickPaginationCursorIndex(docs);
 
                 if (cursorIndex >= 0) {
-                    lastUpdateDoc = updatesSnap.docs[cursorIndex];
+                    lastUpdateDoc = docs[cursorIndex];
                     syncedUpdateCount += cursorIndex + 1;
                 }
 
-                hasMoreUpdates = hasMorePages(updatesSnap.docs.length, BATCH_SIZE);
+                // Unacknowledged writes sort after every committed document
+                // (their createdAt is still pending), so a page that ends in
+                // one is the last. Paging on from the cursor would only read
+                // them again: endlessly, once they fill a whole page.
+                hasMoreUpdates = hasMorePages(docs.length, BATCH_SIZE) && cursorIndex === docs.length - 1;
             }
         }
+
+        // Must finish before history is read: a compaction that reclaims a
+        // blob meanwhile moved its content to the tiers read next.
+        //
+        // Local persistence may be about to load what the blobs hold: when
+        // a pointer can tell, wait for it rather than download them again.
+        if (ctx.localReady && pendingUpdates.some(({ data }) => data.structRuns)) await ctx.localReady;
+        await downloadUpdateBlobs(ctx.storage, pendingUpdates, ydoc, isDestroyed);
+        if (isDestroyed()) return { success: false, updatesApplied: 0, localUpdatesPushed: false, lastSyncedDoc: null, syncedUpdateCount: 0, lastHistoryDoc: null, snapshotVersion: null, epoch: 0 };
 
         // 2. Fetch History Segments (Tier 2) with pagination (P0.1 fix)
         let lastHistoryDoc: QueryDocumentSnapshot | null = null;
@@ -384,7 +471,8 @@ export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> 
             if (historySnap.empty) {
                 hasMoreHistory = false;
             } else {
-                historySnap.forEach(snap => {
+                const docs = historySnap.docs;
+                docs.forEach(snap => {
                     const data = snap.data();
                     if (data && data.segment) {
                         pendingUpdates.push({ type: 'history', data, priority: 2 });
@@ -392,17 +480,15 @@ export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> 
                 });
 
                 // FIX: Verify cursor is committed
-                let candidateDoc: QueryDocumentSnapshot | null = historySnap.docs[historySnap.docs.length - 1];
-                while (candidateDoc && candidateDoc.metadata.hasPendingWrites) {
-                    const idx = historySnap.docs.indexOf(candidateDoc);
-                    candidateDoc = idx > 0 ? historySnap.docs[idx - 1] : null;
+                const cursorIndex = pickPaginationCursorIndex(docs);
+
+                if (cursorIndex >= 0) {
+                    lastHistoryDoc = docs[cursorIndex];
                 }
 
-                if (candidateDoc) {
-                    lastHistoryDoc = candidateDoc;
-                }
-
-                hasMoreHistory = historySnap.docs.length === BATCH_SIZE;
+                // Without a committed document the cursor stays put, and the
+                // next query would return this same page
+                hasMoreHistory = hasMorePages(docs.length, BATCH_SIZE) && cursorIndex >= 0;
             }
         }
 
@@ -462,6 +548,7 @@ export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> 
                     processSnapshotMetadata(data, snapshotSVMap);
                 }
                 let legacySnapshotBlob: Uint8Array | null = null;
+                let fingerprintDownload: Promise<void> | undefined;
 
                 // The delete-set fingerprint written by compaction is a
                 // structs-empty update. Treating it as a regular update both
@@ -475,20 +562,30 @@ export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> 
                     // Cloud Storage. Download it: it is O(delete-set) and its
                     // absence would cost far more — the push guard could not
                     // prove coverage, so EVERY reconnect would write a
-                    // spurious O(delete-set) update document.
-                    try {
-                        const buffer = await getBytes(ref(ctx.storage, data.deleteSetStoragePath));
-                        pendingUpdates.push({
-                            type: 'update',
-                            data: { update: new Uint8Array(buffer), epoch: serverEpoch },
-                            priority: 2,
-                            fingerprint: true,
-                        });
-                    } catch (dsErr) {
-                        // Coverage falls back to the other server blobs; worst
-                        // case is a redundant (idempotent) push.
-                        console.warn("Failed to download delete-set fingerprint", dsErr);
-                    }
+                    // spurious O(delete-set) update document. It arrives
+                    // beside the fold tail or snapshot below (awaited after
+                    // them) and never rejects.
+                    const downloadFingerprint = async () => {
+                        try {
+                            const buffer = await getBytes(ref(ctx.storage, data.deleteSetStoragePath));
+                            pendingUpdates.push({
+                                type: 'update',
+                                data: { update: new Uint8Array(buffer), epoch: serverEpoch },
+                                priority: 2,
+                                fingerprint: true,
+                            });
+                        } catch (dsErr) {
+                            // Coverage falls back to the other server blobs; worst
+                            // case is a redundant (idempotent) push.
+                            console.warn("Failed to download delete-set fingerprint", dsErr);
+                            // The deletions are missing, though, when the local
+                            // doc covers the snapshot's clocks and skips it: the
+                            // snapshot listener must not take this version for
+                            // processed, but fetch them (it retries).
+                            snapshotVersion = null;
+                        }
+                    };
+                    fingerprintDownload = downloadFingerprint();
                 }
 
                 // Fetch snapshot from Cloud Storage if available
@@ -554,6 +651,8 @@ export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> 
                         processSnapshotMetadata(data, snapshotSVMap);
                     }
                 }
+
+                await fingerprintDownload;
             }
         }
         // The Storage downloads above can take seconds: a provider destroyed
@@ -653,7 +752,6 @@ export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> 
         // one-character offline edit is written as an O(delete-set) update
         // that every peer integrates and the next segment inherits.
         const serverSV = writeStateVector(serverSVMap);
-        let localUpdatesPushed = false;
 
         // No await from here to the diff: the push covers exactly what the
         // doc holds now (see SyncContext.onLocalStateCaptured).
@@ -690,91 +788,107 @@ export async function performInitialSync(ctx: SyncContext): Promise<SyncResult> 
             shouldPush = diffHasPayload(localDiff.byteLength);
         }
 
-        if (shouldPush && localDiff !== null) {
-            console.log("Pushing missing local updates to Firestore.");
-            const clockEnds = extractClockEnds(localDiff);
-            const epochTag = buildEpochTag(serverEpoch);
-            // Readers may already hold every struct (from a save that
-            // committed after the reads above); the flag keeps them from
-            // skipping its deletions as redundant.
-            const deletionTag = updateEndsWithDeletions(localDiff) ? { hasDeletions: true } : {};
-
-            if (diffNeedsStorage(localDiff.byteLength, DEFAULTS.INLINE_UPDATE_LIMIT)) {
-                // Storage-backed update: upload binary to Cloud Storage
-                const storagePath = largeUpdatePath(path, uid, Date.now(), generateSessionId());
-                const storageRef = ref(ctx.storage, storagePath);
-                await uploadBlob(ctx.storage, storagePath, localDiff);
-
-                // Write lightweight pointer document to updates collection
-                const pkg: any = {
-                    updateStoragePath: storagePath,
-                    createdAt: serverTimestamp(),
-                    createdBy: uid,
-                    ...epochTag,
-                    ...aggregateClockEnds(clockEnds),
-                    ...deletionTag
-                };
-                try {
-                    await addDoc(collection(db, path, FIRESTORE_PATHS.UPDATES), pkg);
-                } catch (pointerErr) {
-                    // Committed by an earlier send whose ack was lost: the
-                    // pointer is live (see isLostAckCommit).
-                    if (!isLostAckCommit(pointerErr)) {
-                        // Any other rejected write never commits (the SDK
-                        // retries transient errors itself), and the sync
-                        // retry pushes again under a new path: delete this
-                        // copy instead of orphaning it, in the background.
-                        deleteObject(storageRef).catch(err => {
-                            console.warn(`Failed to delete unreferenced update blob ${storagePath}`, err);
-                        });
-                        throw pointerErr;
-                    }
-                }
-                // A re-send may have re-created a pointer whose blob a
-                // compaction already reclaimed
-                await restoreMissingBlob(ctx.storage, storagePath, localDiff);
-                console.log(`Oversized initial sync diff (${localDiff.byteLength} bytes) offloaded to Cloud Storage: ${storagePath}`);
-            } else {
-                // Standard inline update
-                const pkg: any = {
-                    update: Bytes.fromUint8Array(localDiff),
-                    createdAt: serverTimestamp(),
-                    createdBy: uid,
-                    ...epochTag,
-                    ...aggregateClockEnds(clockEnds),
-                    ...deletionTag
-                };
-                await addDoc(collection(db, path, FIRESTORE_PATHS.UPDATES), pkg);
-            }
-            localUpdatesPushed = true;
-        }
-
         return {
             success: true,
             updatesApplied,
-            localUpdatesPushed,
+            localUpdatesPushed: false,
             lastSyncedDoc: lastUpdateDoc,
             syncedUpdateCount,
             lastHistoryDoc,
             snapshotVersion,
-            epoch: serverEpoch
+            epoch: serverEpoch,
+            ...(shouldPush && localDiff !== null ? { localDiff } : {}),
         };
     } catch (err) {
-        if (!isClientOfflineError(err)) {
-            console.error("Sync failed", err);
-        }
-        return {
-            success: false,
-            error: err instanceof Error ? err : new Error(String(err)),
-            updatesApplied: 0,
-            localUpdatesPushed: false,
-            lastSyncedDoc: null,
-            syncedUpdateCount: 0,
-            lastHistoryDoc: null,
-            snapshotVersion: null,
-            epoch: 0
-        };
+        return failedSync(err);
     }
+}
+
+/**
+ * Writes the local changes the server lacks as one update document.
+ *
+ * @param ctx - Sync context
+ * @param localDiff - The diff to push
+ * @param serverEpoch - The epoch initial sync adopted
+ * @throws When the diff was not written.
+ */
+async function pushLocalDiff(ctx: SyncContext, localDiff: Uint8Array, serverEpoch: number): Promise<void> {
+    const { db, path, uid } = ctx;
+
+    console.log("Pushing missing local updates to Firestore.");
+    const clockEnds = extractClockEnds(localDiff);
+    const epochTag = buildEpochTag(serverEpoch);
+    // Readers may already hold every struct (from a save that
+    // committed after the reads above); the flag keeps them from
+    // skipping its deletions as redundant.
+    const deletionTag = updateEndsWithDeletions(localDiff) ? { hasDeletions: true } : {};
+
+    if (diffNeedsStorage(localDiff.byteLength, DEFAULTS.INLINE_UPDATE_LIMIT)) {
+        // Storage-backed update: upload binary to Cloud Storage
+        const storagePath = largeUpdatePath(path, uid, Date.now(), generateSessionId());
+        const storageRef = ref(ctx.storage, storagePath);
+        await uploadBlob(ctx.storage, storagePath, localDiff);
+
+        // Write lightweight pointer document to updates collection
+        const pkg: any = {
+            updateStoragePath: storagePath,
+            createdAt: serverTimestamp(),
+            createdBy: uid,
+            ...epochTag,
+            ...aggregateClockEnds(clockEnds),
+            ...deletionTag,
+            ...describeStoredUpdate(localDiff)
+        };
+        try {
+            await addDoc(collection(db, path, FIRESTORE_PATHS.UPDATES), pkg);
+        } catch (pointerErr) {
+            // Committed by an earlier send whose ack was lost: the
+            // pointer is live (see isLostAckCommit).
+            if (!isLostAckCommit(pointerErr)) {
+                // Any other rejected write never commits (the SDK
+                // retries transient errors itself), and the sync
+                // retry pushes again under a new path: delete this
+                // copy instead of orphaning it, in the background.
+                deleteObject(storageRef).catch(err => {
+                    console.warn(`Failed to delete unreferenced update blob ${storagePath}`, err);
+                });
+                throw pointerErr;
+            }
+        }
+        // A re-send may have re-created a pointer whose blob a
+        // compaction already reclaimed
+        await restoreMissingBlob(ctx.storage, storagePath, localDiff);
+        console.log(`Oversized initial sync diff (${localDiff.byteLength} bytes) offloaded to Cloud Storage: ${storagePath}`);
+    } else {
+        // Standard inline update
+        const pkg: any = {
+            update: Bytes.fromUint8Array(localDiff),
+            createdAt: serverTimestamp(),
+            createdBy: uid,
+            ...epochTag,
+            ...aggregateClockEnds(clockEnds),
+            ...deletionTag
+        };
+        await addDoc(collection(db, path, FIRESTORE_PATHS.UPDATES), pkg);
+    }
+}
+
+/** The result of an initial sync that failed with `err`. */
+function failedSync(err: unknown): SyncResult {
+    if (!isClientOfflineError(err)) {
+        console.error("Sync failed", err);
+    }
+    return {
+        success: false,
+        error: err instanceof Error ? err : new Error(String(err)),
+        updatesApplied: 0,
+        localUpdatesPushed: false,
+        lastSyncedDoc: null,
+        syncedUpdateCount: 0,
+        lastHistoryDoc: null,
+        snapshotVersion: null,
+        epoch: 0
+    };
 }
 
 /**
@@ -814,8 +928,12 @@ export function createUpdateListener(ctx: SyncContext, startAfterDoc: QueryDocum
         );
     }
 
-    // Cache local state vector for redundancy checks (P3.0 Optimization)
-    let localSVMap = Y.decodeStateVector(Y.encodeStateVector(ydoc));
+    // Redundancy checks read the clocks they need from the struct store, O(1)
+    // per client. A cached state vector would have to be re-parsed from every
+    // update and rebuilt in O(clients) while structs are parked, and it misses
+    // whatever reaches the doc without passing through this listener (folds,
+    // segments, local persistence, another provider on the same doc).
+    const localClocks = { get: (client: number) => Y.getState(ydoc.store, client) };
 
     // Rate-limit compaction triggers: above the threshold, every snapshot
     // delivery on every client would otherwise fire a (mostly futile) lock
@@ -835,6 +953,41 @@ export function createUpdateListener(ctx: SyncContext, startAfterDoc: QueryDocum
     // threshold themselves would ever compact. They leave the count once a
     // trigger hands them to compaction, which drains oldest-first.
     let backlog = syncedUpdateCount;
+
+    // Whether the doc already holds everything an update document carries
+    // (clocks cannot prove that for deletions, see update-metadata)
+    const isHeld = (data: any): boolean =>
+        !data.hasDeletions && data.clientIDs?.length > 0 && data.clientClocks?.length > 0 &&
+        isUpdateRedundant(localClocks, data.clientIDs, data.clientClocks);
+
+    // One delivery can carry any number of pointers (a tab resuming after
+    // hours offline), each to a blob above INLINE_UPDATE_LIMIT.
+    const downloadSlot = createLimiter(MAX_LISTENER_DOWNLOADS);
+
+    // Defined outside the snapshot callback: a closure created in there keeps
+    // the callback's whole scope alive, i.e. every inline update delivered
+    // together with the pointer, for as long as the download runs or retries.
+    const applyStoredUpdate = async (docRef: DocumentReference, data: any): Promise<void> => {
+        // A fold or segment can bring the update in while it waits for its
+        // slot, downloads or retries: nothing is left to fetch or apply then.
+        const isSettled = () => isStopped() || isHeld(data);
+        try {
+            const buffer = await downloadWithRetry(ctx.storage, data.updateStoragePath, isSettled, downloadSlot);
+            // Listener may have stopped (or the provider been destroyed) while downloading
+            if (buffer === null || isSettled()) return;
+            Y.applyUpdate(ydoc, new Uint8Array(buffer), FIREBASE_ORIGINS.UPDATE);
+        } catch (e) {
+            // Compacted away mid-download: the blob is deleted once the
+            // pointer's deletion commits, and the fold or segment holding the
+            // update arrives through the other listeners.
+            if (isPermanentDownloadError(e) && (isSettled() || !(await updateDocExists(docRef)))) {
+                return;
+            }
+            console.error(`Failed to apply storage-backed update ${docRef.id} (quarantined)`, e);
+            ctx.corruptedDocIds?.add(docRef.id);
+            ctx.onCorruptedDocument?.(docRef.id, e instanceof Error ? e : new Error(String(e)));
+        }
+    };
 
     const unsubscribe = onSnapshot(liveUpdatesQ, (snapshot) => {
         const changes = snapshot.docChanges();
@@ -882,46 +1035,16 @@ export function createUpdateListener(ctx: SyncContext, startAfterDoc: QueryDocum
                     currentEpoch: ctx.getEpoch?.() ?? 0,
                     docId,
                     corruptedDocIds: ctx.corruptedDocIds,
-                    localSVMap,
+                    localSVMap: localClocks,
                 });
 
-                if (plan.kind === 'skip-own') {
-                    // Refresh the clocks it touches anyway so later checks stay accurate.
-                    refreshLocalClocks({ type: 'update', data }, ydoc, localSVMap);
-                    // Our initial-sync push also carries any structs parked in
-                    // pendingStructs; re-base while anything is still parked.
-                    rebaseIfPending(ydoc, localSVMap);
-                    return;
-                }
                 if (plan.kind !== 'download' && plan.kind !== 'apply-inline') {
                     return;
                 }
 
                 // Handle storage-backed update (oversized diff offloaded to Cloud Storage)
                 if (plan.kind === 'download') {
-                    (async () => {
-                        try {
-                            const buffer = await downloadWithRetry(ctx.storage, data.updateStoragePath, isStopped);
-                            // Listener may have stopped (or the provider been destroyed) while downloading
-                            if (buffer === null || isStopped()) return;
-                            const update = new Uint8Array(buffer);
-                            Y.applyUpdate(ydoc, update, FIREBASE_ORIGINS.UPDATE);
-                            // Incremental update of cached state vector (P3.0 Optimization)
-                            refreshLocalClocks({ type: 'update', data }, ydoc, localSVMap);
-                            rebaseIfPending(ydoc, localSVMap);
-                        } catch (e) {
-                            // Compacted away mid-download: the blob is
-                            // deleted once the pointer's deletion commits,
-                            // and the fold or segment holding the update
-                            // arrives through the other listeners.
-                            if (isPermanentDownloadError(e) && !(await updateDocExists(change.doc.ref))) {
-                                return;
-                            }
-                            console.error(`Failed to apply storage-backed update ${docId} (quarantined)`, e);
-                            ctx.corruptedDocIds?.add(docId);
-                            ctx.onCorruptedDocument?.(docId, e instanceof Error ? e : new Error(String(e)));
-                        }
-                    })();
+                    applyStoredUpdate(change.doc.ref, data);
                     return;
                 }
 
@@ -936,16 +1059,12 @@ export function createUpdateListener(ctx: SyncContext, startAfterDoc: QueryDocum
                 for (const { docId, data } of inlineBatch) {
                     // Re-check redundancy as the state vector evolves within
                     // the batch (preserves the sequential semantics)
-                    if (!data.hasDeletions && data.clientIDs?.length > 0 && data.clientClocks?.length > 0 &&
-                        isUpdateRedundant(localSVMap, data.clientIDs, data.clientClocks)) {
+                    if (isHeld(data)) {
                         continue;
                     }
                     try {
                         const update = (data.update as Bytes).toUint8Array();
                         Y.applyUpdate(ydoc, update, FIREBASE_ORIGINS.UPDATE);
-                        // Incremental update of cached state vector (P3.0 Optimization)
-                        refreshLocalClocks({ type: 'update', data }, ydoc, localSVMap);
-                        rebaseIfPending(ydoc, localSVMap);
                     } catch (e) {
                         console.error(`Failed to apply update ${docId} (quarantined)`, e);
                         ctx.corruptedDocIds?.add(docId);
@@ -1010,9 +1129,9 @@ export function createSnapshotListener(ctx: SyncContext, initialVersion: number 
 
     // Each new fold carries the whole delete-set again; when the local doc
     // already holds every deletion in it, applying it is an O(delete-set)
-    // no-op (see fingerprintIsRedundant).
+    // no-op (see docHoldsFingerprint).
     const applyFingerprint = (fingerprint: Uint8Array): void => {
-        if (!fingerprintIsRedundant(fingerprint, Y.createDeleteSetFromStructStore((ydoc as any).store))) {
+        if (!docHoldsFingerprint(fingerprint, ydoc)) {
             Y.applyUpdate(ydoc, fingerprint, FIREBASE_ORIGINS.SNAPSHOT);
         }
     };
@@ -1048,6 +1167,9 @@ export function createSnapshotListener(ctx: SyncContext, initialVersion: number 
             return;
         }
         const delivery = ++latestDelivery;
+        // Stopped, destroyed, fenced, or superseded by a newer fold
+        const deliveryStopped = () =>
+            stopped || isDestroyed() || (ctx.getEpoch?.() ?? 0) !== snapEpoch || delivery !== latestDelivery;
 
         // A new version means a fold committed (ours or another client's).
         ctx.onCompactionProgress?.();
@@ -1066,24 +1188,41 @@ export function createSnapshotListener(ctx: SyncContext, initialVersion: number 
             } catch (e) {
                 console.warn("Failed to apply snapshot delete-set fingerprint", e);
             }
-        } else if (data.deleteSetStoragePath) {
-            // Oversized fingerprint offloaded to Cloud Storage
-            try {
-                const buffer = await getBytes(ref(storage, data.deleteSetStoragePath));
-                if (isDestroyed()) return;
-                applyFingerprint(new Uint8Array(buffer));
-            } catch (e) {
-                console.warn("Failed to apply storage-backed delete-set fingerprint", e);
-            }
         }
+        // Each check encodes and decodes the local state vector, which gains
+        // an entry per session ever: repeat it only when the doc may have changed
+        let covered = localCoversSnapshot(data, ydoc);
         // A client that missed only this fold (e.g. offline across it)
-        // lacks just its tail; the check below decides whether that sufficed.
-        if (!localCoversSnapshot(data, ydoc) && foldTailMayCatchUp(data, ydoc)) {
+        // lacks just its tail; the re-check decides whether that sufficed.
+        if (!covered && foldTailMayCatchUp(data, ydoc)) {
             const tailStopped = () => stopped || isDestroyed() || (ctx.getEpoch?.() ?? 0) !== snapEpoch;
             await applyFoldTail(storage, data, ydoc, tailStopped);
             if (tailStopped()) return;
+            covered = localCoversSnapshot(data, ydoc);
         }
-        if (localCoversSnapshot(data, ydoc)) {
+        // Oversized fingerprint offloaded to Cloud Storage. A snapshot
+        // carries its whole delete-set, so only a client that does not get
+        // the snapshot (here, or below once it proves unusable) fetches it.
+        // Transient failures are retried: it is then the only source of
+        // the fold's deletions, and an unchanged main document is not
+        // delivered again.
+        const applyOffloadedFingerprint = async (): Promise<void> => {
+            if (data.deleteSet || !data.deleteSetStoragePath) return;
+            try {
+                const buffer = await downloadWithRetry(storage, data.deleteSetStoragePath, deliveryStopped);
+                if (buffer === null || deliveryStopped()) return;
+                applyFingerprint(new Uint8Array(buffer));
+            } catch (e) {
+                if (deliveryStopped()) return;
+                console.warn("Failed to apply storage-backed delete-set fingerprint", e);
+            }
+        };
+        if (data.deleteSetStoragePath
+            && (covered || !data.snapshotStoragePath || ctx.corruptedDocIds?.has(`snapshot:${data.snapshotStoragePath}`))) {
+            await applyOffloadedFingerprint();
+            if (deliveryStopped()) return;
+        }
+        if (covered) {
             if (typeof data.version === 'number') {
                 lastProcessedVersion = data.version;
             }
@@ -1105,17 +1244,15 @@ export function createSnapshotListener(ctx: SyncContext, initialVersion: number 
                 return;
             }
 
-            const snapshotStopped = () =>
-                stopped || isDestroyed() || (ctx.getEpoch?.() ?? 0) !== snapEpoch || delivery !== latestDelivery;
             try {
                 // Transient failures are retried: an unchanged main document
                 // is not delivered again (see downloadWithRetry)
-                const buffer = await downloadWithRetry(storage, data.snapshotStoragePath, snapshotStopped);
+                const buffer = await downloadWithRetry(storage, data.snapshotStoragePath, deliveryStopped);
                 // Stopped, destroyed or superseded while downloading
-                if (buffer === null || snapshotStopped()) return;
+                if (buffer === null || deliveryStopped()) return;
                 // Only what the local doc lacks (see diffSnapshotForLocal)
                 const content = await diffSnapshotForLocal(new Uint8Array(buffer), data, ydoc);
-                if (snapshotStopped()) return;
+                if (deliveryStopped()) return;
                 Y.applyUpdate(ydoc, content, FIREBASE_ORIGINS.SNAPSHOT);
                 if (typeof data.version === 'number') {
                     lastProcessedVersion = data.version;
@@ -1123,11 +1260,12 @@ export function createSnapshotListener(ctx: SyncContext, initialVersion: number 
             } catch (storageErr) {
                 // A newer fold deletes this blob once it commits; only a
                 // failure of the current delivery is a corrupted snapshot.
-                if (snapshotStopped()) return;
+                if (deliveryStopped()) return;
                 console.error(`Failed to apply snapshot ${snapshotKey} (quarantined)`, storageErr);
                 ctx.corruptedDocIds?.add(snapshotKey);
                 lastQuarantinedPath = snapshotKey;
                 ctx.onCorruptedDocument?.(snapshotKey, storageErr instanceof Error ? storageErr : new Error(String(storageErr)));
+                await applyOffloadedFingerprint();
             }
         }
         // Handle Firestore Document Snapshot (legacy/small documents)
@@ -1163,15 +1301,38 @@ export function createSnapshotListener(ctx: SyncContext, initialVersion: number 
 }
 
 /**
+ * A segment's position in the history order. Unlike the segment's document
+ * snapshot, keeping one does not keep the segment's payload (up to ~1 MB)
+ * in memory.
+ */
+export interface HistoryCursor {
+    startTime: Timestamp;
+    id: string;
+}
+
+/** The cursor of a committed history segment. */
+export function historyCursor(segment: QueryDocumentSnapshot): HistoryCursor {
+    return { startTime: segment.get('startTime'), id: segment.id };
+}
+
+/**
  * Creates a real-time listener for new history segments.
  * 
  * Uses the last known history document as a cursor to only fetch NEW segments.
  */
-export function createHistoryListener(ctx: SyncContext, startAfterDoc: QueryDocumentSnapshot | null): Unsubscribe {
+export function createHistoryListener(ctx: SyncContext, startAfterDoc: QueryDocumentSnapshot | HistoryCursor | null): Unsubscribe {
     const { db, path, doc: ydoc, onListenerError } = ctx;
 
     let q;
-    if (startAfterDoc) {
+    if (startAfterDoc && 'startTime' in startAfterDoc) {
+        // The same query as below: Firestore orders equal start times by id
+        q = query(
+            collection(db, path, FIRESTORE_PATHS.HISTORY),
+            orderBy('startTime', 'asc'),
+            orderBy(documentId(), 'asc'),
+            startAfter(startAfterDoc.startTime, startAfterDoc.id)
+        );
+    } else if (startAfterDoc) {
         q = query(
             collection(db, path, FIRESTORE_PATHS.HISTORY),
             orderBy('startTime', 'asc'),
@@ -1189,19 +1350,26 @@ export function createHistoryListener(ctx: SyncContext, startAfterDoc: QueryDocu
         );
     }
 
-    // Cache local state vector for redundancy checks (P3.0 Optimization)
-    let localSVMap = Y.decodeStateVector(Y.encodeStateVector(ydoc));
+    // Live clocks (see createUpdateListener): the other listeners and local
+    // edits advance the doc too, and a segment merged from updates received
+    // live is redundant.
+    const localClocks = { get: (client: number) => Y.getState(ydoc.store, client) };
 
     return onSnapshot(q, (snapshot) => {
         // Collect first, then apply in one transaction (see
         // createUpdateListener): several segments can land in a single
         // delivery, e.g. when the listener resumes after compaction.
         const batch: { docId: string; data: any }[] = [];
+        let newest: QueryDocumentSnapshot | undefined;
 
         snapshot.docChanges().forEach((change) => {
             if (change.type === 'added') {
                 const data = change.doc.data();
                 const docId = change.doc.id;
+
+                // Only a committed document can be a cursor (its start time
+                // is still pending otherwise)
+                if (!change.doc.metadata?.hasPendingWrites) newest = change.doc;
 
                 // Epoch fence (see createUpdateListener)
                 const docEpoch = typeof data?.epoch === 'number' ? data.epoch : 0;
@@ -1231,12 +1399,9 @@ export function createHistoryListener(ctx: SyncContext, startAfterDoc: QueryDocu
                             priority: 2
                         };
 
-                        if (!isItemRedundant(item, localSVMap)) {
+                        if (!isItemRedundant(item, localClocks)) {
                             // Apply it
                             Y.applyUpdate(ydoc, (data.segment as Bytes).toUint8Array(), FIREBASE_ORIGINS.HISTORY);
-                            // Incremental update of cached state vector (P3.0 Optimization)
-                            refreshLocalClocks(item, ydoc, localSVMap);
-                            rebaseIfPending(ydoc, localSVMap);
                         }
                     } catch (err) {
                         console.error(`Failed to apply history segment ${docId} (quarantined)`, err);
@@ -1250,6 +1415,12 @@ export function createHistoryListener(ctx: SyncContext, startAfterDoc: QueryDocu
             } else {
                 ydoc.transact(applyBatch, FIREBASE_ORIGINS.HISTORY);
             }
+        }
+
+        // A delivery from the cache may still lack segments older than the
+        // ones it holds
+        if (newest && !isServedFromCache(snapshot)) {
+            ctx.onHistoryDelivered?.(newest);
         }
     }, (error) => {
         console.error("History listener failed", error);
@@ -1310,34 +1481,88 @@ async function updateDocExists(docRef: DocumentReference): Promise<boolean> {
 }
 
 /**
+ * Storage-backed updates the update listener downloads at a time. Their
+ * blobs are all above INLINE_UPDATE_LIMIT and are held in memory until
+ * applied. The slots go out in delivery order, so an update rarely lands
+ * before the one it depends on (Yjs re-encodes it to park it until then).
+ */
+const MAX_LISTENER_DOWNLOADS = 4;
+
+/**
+ * Longest wait between download attempts. The SDK spends two minutes of its
+ * own on network errors, 5xx and 429 before an attempt fails, so failures in
+ * quick succession are refusals (security rules, quota, billing): every
+ * client would repeat them for every such blob as long as it is open.
+ */
+const MAX_DOWNLOAD_BACKOFF_MS = 60_000;
+
+/** How soon a download backing off notices that its listener has stopped */
+const RETRY_WAIT_STEP_MS = 500;
+
+type Limiter = <T>(task: () => Promise<T>) => Promise<T>;
+
+/** Runs at most `max` tasks at a time; further ones start in call order. */
+function createLimiter(max: number): Limiter {
+    let running = 0;
+    const waiting: (() => void)[] = [];
+    return async (task) => {
+        if (running < max) {
+            running++;
+        } else {
+            // The finishing task hands its slot over
+            await new Promise<void>(resolve => waiting.push(resolve));
+        }
+        try {
+            return await task();
+        } finally {
+            const next = waiting.shift();
+            if (next) {
+                next();
+            } else {
+                running--;
+            }
+        }
+    };
+}
+
+/**
  * Downloads a blob for a listener (a storage-backed update or a snapshot),
  * retrying failures that may be transient.
  *
  * An update document is never delivered again, and neither is an unchanged
  * main document, so giving up on a network error would drop the update or
  * fold for the rest of the session. Failures are retried for as long as
- * the listener runs, with a backoff that stops growing after
- * DEFAULTS.MAX_RETRIES attempts; a permanent failure is rethrown so the
- * caller quarantines the document.
+ * the listener runs, with a backoff that grows up to
+ * MAX_DOWNLOAD_BACKOFF_MS; a permanent failure is rethrown so the caller
+ * quarantines the document.
  *
  * @param storage - Firebase Storage instance
  * @param storagePath - The blob path
  * @param isStopped - Whether the listener has stopped
+ * @param slot - Runs each attempt, so that attempts sharing it are bounded.
+ *   A download waiting out a backoff holds no slot: one that keeps failing
+ *   never blocks the others.
  * @returns The blob, or null when the listener stopped first
  */
 async function downloadWithRetry(
     storage: FirebaseStorage,
     storagePath: string,
-    isStopped: () => boolean
+    isStopped: () => boolean,
+    slot: Limiter = task => task()
 ): Promise<ArrayBuffer | null> {
     for (let attempt = 1; !isStopped(); attempt++) {
         try {
-            return await getBytes(ref(storage, storagePath));
+            // Asked again once the slot is free: it can take a while
+            return await slot(async () => isStopped() ? null : getBytes(ref(storage, storagePath)));
         } catch (e) {
             if (isPermanentDownloadError(e)) throw e;
-            const backoff = calculateBackoff(Math.min(attempt, DEFAULTS.MAX_RETRIES));
+            const backoff = Math.min(calculateBackoff(attempt), MAX_DOWNLOAD_BACKOFF_MS);
             console.warn(`Failed to download ${storagePath} (attempt ${attempt}). Retrying in ${Math.floor(backoff)}ms...`, e);
-            await wait(backoff);
+            // In short steps: the timer keeps the doc in memory and a Node
+            // process running, so it must not outlast the need for the blob.
+            for (let left = backoff; left > 0 && !isStopped(); left -= RETRY_WAIT_STEP_MS) {
+                await wait(Math.min(left, RETRY_WAIT_STEP_MS));
+            }
         }
     }
     return null;

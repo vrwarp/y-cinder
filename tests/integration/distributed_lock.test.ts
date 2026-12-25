@@ -22,7 +22,7 @@ describe('Distributed Compaction Lock', () => {
     let app: any;
     let db: any;
     let path: string;
-    let mainProvider: FireProvider;
+    const live: FireProvider[] = [];
     let counter = 0;
 
     beforeEach(async () => {
@@ -36,8 +36,10 @@ describe('Distributed Compaction Lock', () => {
         path = `tests/${seed}-${rng.string(5)}`;
     });
 
-    afterEach(() => {
-        if (mainProvider) mainProvider.destroy();
+    // Also covers failed tests: a live provider would keep listening and
+    // writing into later ones. destroy() is safe to repeat.
+    afterEach(async () => {
+        await Promise.all(live.splice(0).map(p => p.destroy()));
     });
 
     it('should handle concurrent compaction safely (Thundering Herd)', async () => {
@@ -57,7 +59,7 @@ describe('Distributed Compaction Lock', () => {
             lockTTL: 5000
         });
 
-        mainProvider = p1;
+        live.push(p1, p2);
 
         // 1. Add some work
         await addDoc(collection(db, path, 'updates'), {
@@ -86,8 +88,6 @@ describe('Distributed Compaction Lock', () => {
         const lockRef = doc(db, path, 'metadata/lock_compaction');
         const lockSnap = await getDoc(lockRef);
         expect(lockSnap.exists()).toBe(false);
-
-        p2.destroy();
     });
 
     it('should respect existing valid lock (Mutual Exclusion)', async () => {
@@ -108,7 +108,7 @@ describe('Distributed Compaction Lock', () => {
             ydoc,
             path
         });
-        mainProvider = provider;
+        live.push(provider);
 
         // 2. Attempt compaction
         await provider.compact(); // Should return early because lock is busy
@@ -134,7 +134,7 @@ describe('Distributed Compaction Lock', () => {
             ydoc,
             path
         });
-        mainProvider = provider;
+        live.push(provider);
 
         // 2. Attempt compaction
         await provider.compact();
@@ -159,7 +159,7 @@ describe('Distributed Compaction Lock', () => {
             path,
             maxUpdatesThreshold: 1 // Force work
         });
-        mainProvider = provider;
+        live.push(provider);
 
         // 1. Add some work so compact() actually enters the transaction
         await addDoc(collection(db, path, 'updates'), {

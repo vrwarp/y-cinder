@@ -41,6 +41,7 @@
 
 import {
     Firestore,
+    DocumentReference,
     doc,
     collection,
     Bytes,
@@ -59,7 +60,7 @@ import * as Y from "yjs";
 import { DEFAULTS, FIRESTORE_PATHS } from "./types";
 import { acquireLock, releaseLock } from "./locking";
 import { generateSessionId } from "./utils";
-import { readMainDocState, updateBlobPath } from "./compaction-policy";
+import { blobsReplacedByFold, readMainDocState, updateBlobPath } from "./compaction-policy";
 import { reclaimUpdateBlobs } from "./compaction";
 import { uploadBlob, UpdateBlobReclaim } from "./storage-blobs";
 import {
@@ -71,6 +72,7 @@ import {
     squashSnapshotPath,
     stateVectorCovers,
     stillHoldsLock,
+    VersionEpoch,
 } from './squash-policy';
 
 /** Name of the shared map that carries provider metadata inside the doc. */
@@ -281,7 +283,7 @@ export interface SquashResult {
  * lack that change, and the squashing client stops syncing on success.
  */
 export async function squashDocument(ctx: SquashContext): Promise<SquashResult> {
-    const { db, path, uid, lockTTL, cachedClockOffset, storage, isDestroyed, doc: ydoc } = ctx;
+    const { db, path, uid, lockTTL, cachedClockOffset, storage, doc: ydoc } = ctx;
 
     const hasLock = await acquireLock({ db, path, uid, lockTTL, cachedClockOffset });
     if (!hasLock) {
@@ -293,98 +295,54 @@ export async function squashDocument(ctx: SquashContext): Promise<SquashResult> 
     let changedSinceClone = false;
     const onLiveUpdate = () => { changedSinceClone = true; };
 
+    // The uploaded snapshot, once it is certain that nothing will name it.
+    let abandonedSnapshot: string | null = null;
+
     try {
-        // Snapshot of what exists server-side right now
-        const updatesSnap = await getDocs(query(
-            collection(db, path, FIRESTORE_PATHS.UPDATES),
-            orderBy('createdAt', 'asc'),
-            limit(DEFAULTS.MAX_COMPACTION_UPDATES + 1)
-        ));
-        const historySnap = await getDocs(query(
-            collection(db, path, FIRESTORE_PATHS.HISTORY),
-            orderBy('startTime', 'asc'),
-            limit(DEFAULTS.MAX_COMPACTION_HISTORY + 1)
-        ));
-        if (isDestroyed()) return { success: false, error: new Error('destroyed') };
-
-        if (isNotQuiescent({
-            updateCount: updatesSnap.docs.length,
-            historyCount: historySnap.docs.length,
-            maxUpdates: DEFAULTS.MAX_COMPACTION_UPDATES,
-            maxHistory: DEFAULTS.MAX_COMPACTION_HISTORY,
-        })) {
-            return { success: false, skippedReason: 'not-quiescent' };
-        }
-
         const mainRef = doc(db, path);
-        const mainSnap = await getDoc(mainRef);
-        const mainData = mainSnap.exists() ? mainSnap.data() : undefined;
-        const { version: currentVersion, epoch: currentEpoch } = readVersionEpoch(mainData);
-
-        // The squasher must hold everything the server holds — otherwise
-        // the squashed doc would silently drop other clients' data.
-        const localSV = Y.decodeStateVector(Y.encodeStateVector(ydoc));
-
-        if (!stateVectorCovers(localSV, mainData?.stateVector)) {
-            return { success: false, skippedReason: 'local-behind' };
-        }
-        const pendingDocs = [...updatesSnap.docs, ...historySnap.docs].map(snap => snap.data());
-        for (const data of pendingDocs) {
-            if (!localCoversPendingDoc(localSV, data)) {
-                return { success: false, skippedReason: 'local-behind' };
-            }
-        }
-
-        // State vectors do not move on deletion, so the squasher must also
-        // have applied every deletion the server holds: the snapshot's
-        // delete-set fingerprint (or, predating fingerprints, the snapshot
-        // itself) and each pending update/segment.
-        const deletionBlobs = await Promise.all([
-            mainData?.deleteSet || mainData?.deleteSetStoragePath
-                ? readBlob(storage, mainData.deleteSet, mainData.deleteSetStoragePath)
-                : readBlob(storage, mainData?.content, mainData?.snapshotStoragePath),
-            ...pendingDocs.map(data => readBlob(storage, data.update ?? data.segment, data.updateStoragePath)),
-        ]);
-        for (const blob of deletionBlobs) {
-            if (blob && !localCoversDeletions(ydoc, blob)) {
-                return { success: false, skippedReason: 'local-behind' };
-            }
-        }
+        const verified = await readVerifiedServerState(ctx, mainRef);
+        if ('outcome' in verified) return verified.outcome;
+        const { version: currentVersion, epoch: currentEpoch, pendingRefs, pendingBlobPaths, replacedBlobPaths } = verified;
 
         // Build the new-epoch document
         const newEpoch = currentEpoch + 1;
-        const squashed = buildSquashedDoc(ydoc, newEpoch);
-        ydoc.on('update', onLiveUpdate);
-        let candidate: Uint8Array;
-        let stateVectorB64: string;
-        let dsUpdate: Uint8Array;
-        try {
-            candidate = Y.encodeStateAsUpdate(squashed);
-            const sv = Y.encodeStateVector(squashed);
-            stateVectorB64 = toBase64(sv);
-            dsUpdate = Y.encodeStateAsUpdate(squashed, sv); // structs-empty, empty DS
-        } finally {
-            squashed.destroy();
-        }
-
         const nextVersion = currentVersion + 1;
         const storagePath = squashSnapshotPath(path, newEpoch, nextVersion, generateSessionId());
-        await uploadBlob(storage, storagePath, candidate);
+        // Attached in the same tick as the clone, which is the first thing
+        // the upload does: no change can fall between them.
+        ydoc.on('update', onLiveUpdate);
+        const { stateVectorB64, dsUpdate } = await uploadSquashedDoc(storage, storagePath, ydoc, newEpoch);
 
-        // Blobs of the pointer documents the committed attempt deleted
-        // (reset per attempt: the body re-runs on contention).
-        let deletedBlobs: string[] = [];
+        // Already certain not to commit (checked again below, for a change
+        // during the transaction): save its reads and round trips
+        if (changedSinceClone) {
+            abandonedSnapshot = storagePath;
+            return { success: false, skippedReason: 'local-changed' };
+        }
+
         const result = await runTransaction(db, async (transaction) => {
-            deletedBlobs = [];
             const lockRef = doc(db, path, FIRESTORE_PATHS.LOCK_COMPACTION);
-            const lockSnap = await transaction.get(lockRef);
-            if (!stillHoldsLock(lockSnap.exists() ? lockSnap.data() : undefined, uid)) {
-                throw new Error("Lock lost or expired during squash - aborting.");
+            const [lockSnap, mainCheck] = await Promise.all([transaction.get(lockRef), transaction.get(mainRef)]);
+            const checkData = mainCheck.exists() ? mainCheck.data() : undefined;
+
+            // The SDK re-runs this body when a commit's ack is lost, and
+            // the main document then already names this attempt's blob: the
+            // squash is done. Judged before the lock, which may have
+            // lapsed since. Reporting it as preempted would leak every
+            // blob the commit replaced (the cleanup below).
+            if (checkData?.snapshotStoragePath === storagePath) {
+                return { success: true as const, epoch: newEpoch };
             }
 
-            const mainCheck = await transaction.get(mainRef);
-            const checkData = mainCheck.exists() ? mainCheck.data() : undefined;
+            // A refusal is final: an earlier attempt whose commit is still
+            // in flight verified the lock or main document as it was
+            // before the change that refuses this one, so it cannot land.
+            if (!stillHoldsLock(lockSnap.exists() ? lockSnap.data() : undefined, uid)) {
+                abandonedSnapshot = storagePath;
+                throw new Error("Lock lost or expired during squash - aborting.");
+            }
             if (isSquashPreempted(readVersionEpoch(checkData), { version: currentVersion, epoch: currentEpoch })) {
+                abandonedSnapshot = storagePath;
                 throw new Error("Document changed during squash upload. Aborting.");
             }
 
@@ -422,12 +380,9 @@ export async function squashDocument(ctx: SquashContext): Promise<SquashResult> 
             // Deleted without re-reading: the squashed doc covers every one
             // of them (checked above), and only lock holders delete
             // update/history documents (see "Deletion" in compaction.ts).
-            for (const d of [...updatesSnap.docs, ...historySnap.docs]) {
-                transaction.delete(d.ref);
+            for (const pendingRef of pendingRefs) {
+                transaction.delete(pendingRef);
             }
-            deletedBlobs = updatesSnap.docs
-                .map(d => updateBlobPath(d.data()))
-                .filter((p): p is string => p !== null);
 
             return { success: true as const, epoch: newEpoch };
         });
@@ -439,41 +394,24 @@ export async function squashDocument(ctx: SquashContext): Promise<SquashResult> 
         // the old epoch: listeners drop it, initial sync skips a missing
         // blob, and compaction deletes it unread.
         if (result.success) {
-            await reclaimUpdateBlobs(ctx, deletedBlobs.map(blobPath => ({ path: blobPath })));
+            await reclaimUpdateBlobs(ctx, pendingBlobPaths.map(blobPath => ({ path: blobPath })));
         }
 
         // The transaction committed nothing (the live doc changed after the
         // clone), so nothing references the snapshot uploaded above.
         if (!result.success) {
-            try {
-                await deleteObject(ref(storage, storagePath));
-            } catch { /* orphaned blob is harmless */ }
+            abandonedSnapshot = storagePath;
         }
 
-        // Best-effort cleanup of the previous epoch's blobs
-        if (result.success && typeof mainData?.snapshotStoragePath === 'string') {
-            try {
-                await deleteObject(ref(storage, mainData.snapshotStoragePath));
-            } catch { /* orphaned blob is harmless */ }
-        }
-        if (result.success && typeof mainData?.deleteSetStoragePath === 'string') {
-            try {
-                await deleteObject(ref(storage, mainData.deleteSetStoragePath));
-            } catch { /* orphaned blob is harmless */ }
-        }
-        if (result.success && typeof mainData?.foldTailStoragePath === 'string') {
-            try {
-                await deleteObject(ref(storage, mainData.foldTailStoragePath));
-            } catch { /* orphaned blob is harmless */ }
-        }
-        // ...and those an older client's fold replaced without deleting
-        // them: this commit replaced the record of them
+        // Best-effort cleanup of the previous epoch's blobs, and of those an
+        // older client's fold replaced without deleting them: this commit
+        // replaced the record of them
         if (result.success) {
-            for (const blobPath of readMainDocState(mainData).orphanedBlobPaths) {
+            await Promise.all(replacedBlobPaths.map(async (blobPath) => {
                 try {
                     await deleteObject(ref(storage, blobPath));
                 } catch { /* orphaned blob is harmless */ }
-            }
+            }));
         }
 
         return result;
@@ -481,22 +419,160 @@ export async function squashDocument(ctx: SquashContext): Promise<SquashResult> 
         return { success: false, error: e instanceof Error ? e : new Error(String(e)) };
     } finally {
         ydoc.off('update', onLiveUpdate);
+        if (abandonedSnapshot !== null) {
+            try {
+                await deleteObject(ref(storage, abandonedSnapshot));
+            } catch { /* orphaned blob is harmless */ }
+        }
         await releaseLock({ db, path, uid });
     }
 }
 
+/** The server state a squash replaces, reduced to what its commit needs. */
+interface VerifiedServerState extends VersionEpoch {
+    /** The update/history documents the live doc was checked to cover. */
+    pendingRefs: DocumentReference[];
+    /** The Storage blobs of the pointer documents among them. */
+    pendingBlobPaths: string[];
+    /** The blobs the main document names, which the new snapshot replaces. */
+    replacedBlobPaths: string[];
+}
+
 /**
- * Reads a blob a document stores either inline (Firestore Bytes) or in
- * Cloud Storage.
+ * Reads what the server holds and checks that the live doc covers all of
+ * it (see the preconditions of squashDocument).
  *
- * @returns The bytes, or null when the document carries neither.
+ * A call of its own so that everything it downloads is garbage once it
+ * returns: the pending updates and segments, the delete-set fingerprint or
+ * (on a document that predates fingerprints) the whole snapshot would
+ * otherwise stay reachable from squashDocument's frame through the clone,
+ * the upload and the commit.
+ *
+ * @returns What the commit needs, or the outcome of a squash that must not
+ *          proceed.
  */
-async function readBlob(storage: FirebaseStorage, inline: unknown, storagePath: unknown): Promise<Uint8Array | null> {
-    if (inline) {
-        return (inline as Bytes).toUint8Array();
+async function readVerifiedServerState(
+    ctx: SquashContext,
+    mainRef: DocumentReference
+): Promise<VerifiedServerState | { outcome: SquashResult }> {
+    const { db, path, storage, isDestroyed, doc: ydoc } = ctx;
+    const skip = (skippedReason: SquashResult['skippedReason']) => ({ outcome: { success: false, skippedReason } });
+
+    // Snapshot of what exists server-side right now. Unlike initial sync's,
+    // these reads need no order: only lock holders move data between the
+    // three places, and the commit verifies that this squash held the lock
+    // throughout.
+    const [updatesSnap, historySnap, mainSnap] = await Promise.all([
+        getDocs(query(
+            collection(db, path, FIRESTORE_PATHS.UPDATES),
+            orderBy('createdAt', 'asc'),
+            limit(DEFAULTS.MAX_COMPACTION_UPDATES + 1)
+        )),
+        getDocs(query(
+            collection(db, path, FIRESTORE_PATHS.HISTORY),
+            orderBy('startTime', 'asc'),
+            limit(DEFAULTS.MAX_COMPACTION_HISTORY + 1)
+        )),
+        getDoc(mainRef),
+    ]);
+    if (isDestroyed()) return { outcome: { success: false, error: new Error('destroyed') } };
+
+    if (isNotQuiescent({
+        updateCount: updatesSnap.docs.length,
+        historyCount: historySnap.docs.length,
+        maxUpdates: DEFAULTS.MAX_COMPACTION_UPDATES,
+        maxHistory: DEFAULTS.MAX_COMPACTION_HISTORY,
+    })) {
+        return skip('not-quiescent');
     }
-    if (typeof storagePath === 'string') {
-        return new Uint8Array(await getBytes(ref(storage, storagePath)));
+
+    const mainData = mainSnap.exists() ? mainSnap.data() : undefined;
+
+    // The squasher must hold everything the server holds — otherwise
+    // the squashed doc would silently drop other clients' data.
+    const localSV = Y.decodeStateVector(Y.encodeStateVector(ydoc));
+
+    if (!stateVectorCovers(localSV, mainData?.stateVector)) {
+        return skip('local-behind');
     }
-    return null;
+    const pendingDocs = [...updatesSnap.docs, ...historySnap.docs].map(snap => snap.data());
+    for (const data of pendingDocs) {
+        if (!localCoversPendingDoc(localSV, data)) {
+            return skip('local-behind');
+        }
+    }
+
+    // State vectors do not move on deletion, so the squasher must also
+    // have applied every deletion the server holds: the snapshot's
+    // delete-set fingerprint (or, predating fingerprints, the snapshot
+    // itself) and each pending update/segment, except one flagged as
+    // deleting nothing (only an explicit false says so, see
+    // buildDeltaSegmentDoc). Each blob is checked, and dropped, as soon as
+    // it is there: an inline one before the next is copied out of its
+    // document, a stored one without waiting for the slowest download.
+    const coversDeletionsOf = async (inline: unknown, storagePath: unknown): Promise<boolean> => {
+        if (inline) {
+            return localCoversDeletions(ydoc, (inline as Bytes).toUint8Array());
+        }
+        if (typeof storagePath === 'string') {
+            return localCoversDeletions(ydoc, new Uint8Array(await getBytes(ref(storage, storagePath))));
+        }
+        return true;
+    };
+    const covered = await Promise.all([
+        mainData?.deleteSet || mainData?.deleteSetStoragePath
+            ? coversDeletionsOf(mainData.deleteSet, mainData.deleteSetStoragePath)
+            : coversDeletionsOf(mainData?.content, mainData?.snapshotStoragePath),
+        ...pendingDocs
+            .filter(data => data.hasDeletions !== false)
+            .map(data => coversDeletionsOf(data.update ?? data.segment, data.updateStoragePath)),
+    ]);
+    if (covered.includes(false)) {
+        return skip('local-behind');
+    }
+
+    return {
+        ...readVersionEpoch(mainData),
+        pendingRefs: [...updatesSnap.docs, ...historySnap.docs].map(d => d.ref),
+        pendingBlobPaths: updatesSnap.docs
+            .map(d => updateBlobPath(d.data()))
+            .filter((p): p is string => p !== null),
+        replacedBlobPaths: blobsReplacedByFold(readMainDocState(mainData), []),
+    };
+}
+
+/**
+ * Clones the live doc into a new epoch and uploads the result.
+ *
+ * The clone is taken synchronously, before the first await, and both it
+ * and the encoded snapshot are garbage as soon as they were used: the
+ * clone's object graph is as large as the live document's, so it must not
+ * outlive its encoding (see encodeSquashedDoc) into a seconds-long upload.
+ *
+ * @returns The metadata the main document stores beside the snapshot.
+ */
+async function uploadSquashedDoc(
+    storage: FirebaseStorage,
+    storagePath: string,
+    ydoc: Y.Doc,
+    epoch: number
+): Promise<{ stateVectorB64: string; dsUpdate: Uint8Array }> {
+    const { candidate, stateVectorB64, dsUpdate } = encodeSquashedDoc(ydoc, epoch);
+    await uploadBlob(storage, storagePath, candidate);
+    return { stateVectorB64, dsUpdate };
+}
+
+/** Clones the live doc into `epoch` and encodes the clone. */
+function encodeSquashedDoc(ydoc: Y.Doc, epoch: number): { candidate: Uint8Array; stateVectorB64: string; dsUpdate: Uint8Array } {
+    const squashed = buildSquashedDoc(ydoc, epoch);
+    try {
+        const sv = Y.encodeStateVector(squashed);
+        return {
+            candidate: Y.encodeStateAsUpdate(squashed),
+            stateVectorB64: toBase64(sv),
+            dsUpdate: Y.encodeStateAsUpdate(squashed, sv), // structs-empty, empty DS
+        };
+    } finally {
+        squashed.destroy();
+    }
 }

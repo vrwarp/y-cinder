@@ -56,7 +56,7 @@ describe('Issue 5: destroy() Fire-and-Forget Flush', () => {
         });
 
         // Wait for initial sync
-        await new Promise(r => setTimeout(r, 500));
+        await waitForConditionTruthy(() => provider.synced, { timeout: 30000 });
 
         // Make an update
         ydoc.getText('content').insert(0, 'ImportantData');
@@ -73,9 +73,6 @@ describe('Issue 5: destroy() Fire-and-Forget Flush', () => {
         if (isPromise) {
             await destroyPromise;
         }
-
-        // Small grace period for fire-and-forget write to maybe complete
-        await new Promise(r => setTimeout(r, 500));
 
         // Check if data was persisted
         const updatesSnap = await getDocs(collection(db, path, 'updates'));
@@ -102,7 +99,7 @@ describe('Issue 5: destroy() Fire-and-Forget Flush', () => {
         // Bug: If flush wasn't awaited, content may be empty or partial
         expect(content).toBe('ImportantData');
 
-        provider2.destroy();
+        await provider2.destroy();
     });
 
     it('should wait for flush even with many pending updates', async () => {
@@ -114,7 +111,7 @@ describe('Issue 5: destroy() Fire-and-Forget Flush', () => {
             maxWaitTime: 10000 // Long debounce
         });
 
-        await new Promise(r => setTimeout(r, 500));
+        await waitForConditionTruthy(() => provider.synced, { timeout: 30000 });
 
         // Make many updates rapidly
         for (let i = 0; i < 100; i++) {
@@ -127,7 +124,6 @@ describe('Issue 5: destroy() Fire-and-Forget Flush', () => {
         // Destroy
         const result = provider.destroy();
         if (result instanceof Promise) await result;
-        await new Promise(r => setTimeout(r, 500));
 
         // Verify
         const ydoc2 = new Y.Doc();
@@ -149,7 +145,7 @@ describe('Issue 5: destroy() Fire-and-Forget Flush', () => {
 
         expect(actualContent).toBe(expectedContent);
 
-        provider2.destroy();
+        await provider2.destroy();
     });
 
     it('should handle destroy called during active write', async () => {
@@ -161,7 +157,7 @@ describe('Issue 5: destroy() Fire-and-Forget Flush', () => {
             maxWaitTime: 50 // Short debounce
         });
 
-        await new Promise(r => setTimeout(r, 500));
+        await waitForConditionTruthy(() => provider.synced, { timeout: 30000 });
 
         // Make update
         ydoc.getText('content').insert(0, 'Data1');
@@ -175,7 +171,6 @@ describe('Issue 5: destroy() Fire-and-Forget Flush', () => {
         // Destroy immediately
         const result = provider.destroy();
         if (result instanceof Promise) await result;
-        await new Promise(r => setTimeout(r, 500));
 
         // Verify all data persisted
         const ydoc2 = new Y.Doc();
@@ -197,6 +192,6 @@ describe('Issue 5: destroy() Fire-and-Forget Flush', () => {
         expect(content).toContain('Data1');
         expect(content).toContain('Data2');
 
-        provider2.destroy();
+        await provider2.destroy();
     });
 });

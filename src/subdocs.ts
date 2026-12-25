@@ -109,6 +109,13 @@ const providerDocs = new WeakMap<object, Y.Doc>();
 const waitingDocs = new WeakMap<object, Set<Y.Doc>>();
 
 /**
+ * Destroys of removed subdocs' providers that have not settled yet, by the
+ * map each provider was removed from. Every one may still be flushing its
+ * subdoc's last edits, so destroyAllSubdocs waits for them too.
+ */
+const pendingDestroys = new WeakMap<SubProviderMap, Set<Promise<void>>>();
+
+/**
  * Handles subdocument events (added, removed, loaded).
  * 
  * This function manages the lifecycle of subdocument providers:
@@ -152,9 +159,14 @@ export function handleSubdocs(
         }
         const provider = subProviders.get(guid);
         if (provider && providerDocs.get(provider) === subdoc) {
-            Promise.resolve(provider.destroy()).catch((err: unknown) => {
+            const pending = pendingDestroys.get(subProviders) ?? new Set<Promise<void>>();
+            pendingDestroys.set(subProviders, pending);
+            const destroyed: Promise<void> = Promise.resolve(provider.destroy()).catch((err: unknown) => {
                 console.error(`Failed to destroy subdoc provider ${guid}:`, err);
+            }).then(() => {
+                pending.delete(destroyed);
             });
+            pending.add(destroyed);
             subProviders.delete(guid);
 
             // Hand the guid to an instance that waited for it, unless that
@@ -186,9 +198,13 @@ export function handleSubdocs(
         startSubdocProvider(subdoc, ctx, subProviders);
     });
 
-    // Handle loaded subdocs (explicit subdoc.load() calls)
+    // Handle loaded subdocs (explicit subdoc.load() calls). Yjs also lists
+    // a subdoc here when it is added with shouldLoad set: the loop above
+    // has tried that one, and a failure must not be reported twice.
     loaded.forEach(subdoc => {
-        startSubdocProvider(subdoc, ctx, subProviders);
+        if (!added.has(subdoc)) {
+            startSubdocProvider(subdoc, ctx, subProviders);
+        }
     });
 }
 
@@ -201,8 +217,8 @@ export function handleSubdocs(
  * @param subdoc - The subdocument to sync
  * @param ctx - Subdocument context
  * @param subProviders - Map of existing subdocument providers
- * @returns The created provider, or null if depth limit exceeded or the
- *   subdoc is destroyed
+ * @returns The created provider, or null if depth limit exceeded, the
+ *   subdoc is destroyed or its provider cannot be created
  * 
  * @example
  * ```typescript
@@ -252,23 +268,44 @@ export function startSubdocProvider(
         return null;
     }
 
-    // Create new provider with inherited configuration
-    const provider = ctx.createProvider({
-        firebaseApp: ctx.firebaseApp,
-        ydoc: subdoc,
-        path: subPath,
-        maxUpdatesThreshold: ctx.maxUpdatesThreshold,
-        maxWaitTime: ctx.maxWaitTime,
-        maxAggregationTime: ctx.maxAggregationTime,
-        gcCompaction: ctx.gcCompaction,
-        historyFoldThreshold: ctx.historyFoldThreshold,
-        depth: ctx.depth + 1,
-        lockTTL: ctx.lockTTL,
-        compactionLimit: ctx.compactionLimit,
-        persistence: ctx.persistence,
-        cachedClockOffset: ctx.cachedClockOffset,
-        subdocLoadingMode: ctx.subdocLoadingMode,
-    });
+    // Create new provider with inherited configuration.
+    //
+    // The constructor throws when the guid makes no valid path (a URL, an
+    // empty string). This runs inside Yjs's 'subdocs' event, where an
+    // exception would skip the other subdocs and leave the parent document
+    // with a transaction it never finishes cleaning up: Yjs then emits no
+    // 'update' again, so nothing is saved, and keeps every later
+    // transaction alive. One bad subdoc must not cost the parent its sync.
+    let provider: any;
+    try {
+        provider = ctx.createProvider({
+            firebaseApp: ctx.firebaseApp,
+            ydoc: subdoc,
+            path: subPath,
+            maxUpdatesThreshold: ctx.maxUpdatesThreshold,
+            maxWaitTime: ctx.maxWaitTime,
+            maxAggregationTime: ctx.maxAggregationTime,
+            gcCompaction: ctx.gcCompaction,
+            historyFoldThreshold: ctx.historyFoldThreshold,
+            depth: ctx.depth + 1,
+            lockTTL: ctx.lockTTL,
+            compactionLimit: ctx.compactionLimit,
+            persistence: ctx.persistence,
+            cachedClockOffset: ctx.cachedClockOffset,
+            subdocLoadingMode: ctx.subdocLoadingMode,
+        });
+    } catch (err) {
+        console.error(`Failed to start a provider for subdoc ${guid}:`, err);
+
+        ctx.onConnectionError?.({
+            code: 'subdoc-provider-failed',
+            message: err instanceof Error ? err.message : String(err),
+            path: subPath,
+            doc: subdoc,
+        });
+
+        return null;
+    }
 
     providerDocs.set(provider, subdoc);
     subProviders.set(guid, provider);
@@ -276,7 +313,11 @@ export function startSubdocProvider(
 }
 
 /**
- * Destroys all subdocument providers.
+ * Destroys all subdocument providers, and waits for those of subdocs
+ * removed earlier that are still being destroyed: destroying the parent
+ * document removes every subdoc first, so a caller that destroys the
+ * document and then awaits its provider would otherwise return (and a
+ * serverless function exit) before any subdoc's final flush.
  * 
  * P0.6 FIX: Uses Promise.allSettled instead of Promise.all to ensure
  * all subdocs are destroyed even if one fails. Logs individual failures.
@@ -301,8 +342,12 @@ export async function destroyAllSubdocs(subProviders: SubProviderMap): Promise<v
         }
     );
 
+    // Already started, each with its own flush deadline (they never reject)
+    const earlier = Array.from(pendingDestroys.get(subProviders) ?? []);
+
     // P0.6 FIX: Use allSettled to ensure all subdocs attempt destruction
     const results = await Promise.allSettled(destroyPromises);
+    await Promise.all(earlier);
 
     // Log any failures (but don't throw - we want cleanup to continue)
     const failures = results.filter(r => r.status === 'rejected');

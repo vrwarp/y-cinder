@@ -22,6 +22,10 @@
  *   clientIDs: number[],    // All client IDs in the update
  *   clientClocks: number[], // Per-client clockEnd values (paired with clientIDs)
  *   hasDeletions?: true,    // The update deletes something (omitted when not)
+ *
+ *   // Storage-backed updates only (see describeStoredUpdate)
+ *   structRuns?: number[],  // Flat [client, from, to, ...] clock ranges
+ *   deleteSet?: Bytes,      // Its delete-set, as an update without structs
  * }
  * ```
  *
@@ -33,6 +37,7 @@
  */
 
 import * as Y from "yjs";
+import * as decoding from "lib0/decoding";
 import { UpdateMetadata } from "./types";
 
 /**
@@ -41,6 +46,262 @@ import { UpdateMetadata } from "./types";
  * to avoid Firestore document bloat from massive offline merges.
  */
 const MAX_METADATA_CLIENTS = 50;
+
+type DeleteSet = ReturnType<typeof Y.decodeUpdate>['ds'];
+
+/**
+ * Skips a string, returning its length in UTF-16 units (what Yjs counts).
+ *
+ * ASCII, i.e. nearly every string in an update, is validated and measured
+ * in place. Anything else is decoded by lib0, which rejects invalid UTF-8
+ * exactly as it does for Yjs.
+ */
+function skipString(decoder: decoding.Decoder): number {
+    const start = decoder.pos;
+    const byteLength = decoding.readVarUint(decoder);
+    const { arr, pos } = decoder;
+    skipBytes(decoder, byteLength);
+    for (let i = pos; i < decoder.pos; i++) {
+        if (arr[i] > 0x7f) {
+            decoder.pos = start;
+            return decoding.readVarString(decoder).length;
+        }
+    }
+    return byteLength;
+}
+
+function skipBytes(decoder: decoding.Decoder, byteLength: number): void {
+    if (decoder.pos + byteLength > decoder.arr.length) {
+        throw new Error("Unexpected end of update");
+    }
+    decoder.pos += byteLength;
+}
+
+/** Skips a struct ID: client and clock. */
+function skipID(decoder: decoding.Decoder): void {
+    decoding.readVarUint(decoder);
+    decoding.readVarUint(decoder);
+}
+
+/** Skips a value written by lib0's writeAny. */
+function skipAny(decoder: decoding.Decoder): void {
+    const type = decoding.readUint8(decoder);
+    switch (type) {
+        case 127: // undefined
+        case 126: // null
+        case 121: // false
+        case 120: // true
+            return;
+        case 125: // integer
+            decoding.readVarInt(decoder);
+            return;
+        case 124: // float32
+            skipBytes(decoder, 4);
+            return;
+        case 123: // float64
+        case 122: // bigint
+            skipBytes(decoder, 8);
+            return;
+        case 119:
+            skipString(decoder);
+            return;
+        case 118: { // object
+            const keys = decoding.readVarUint(decoder);
+            for (let i = 0; i < keys; i++) {
+                skipString(decoder);
+                skipAny(decoder);
+            }
+            return;
+        }
+        case 117: { // array
+            const values = decoding.readVarUint(decoder);
+            for (let i = 0; i < values; i++) {
+                skipAny(decoder);
+            }
+            return;
+        }
+        case 116: // Uint8Array
+            skipBytes(decoder, decoding.readVarUint(decoder));
+            return;
+        default:
+            throw new Error(`Unknown value type ${type}`);
+    }
+}
+
+/** Skips an Item's content, returning its length in clocks. */
+function skipContent(decoder: decoding.Decoder, contentRef: number): number {
+    switch (contentRef) {
+        case 1: // ContentDeleted
+            return decoding.readVarUint(decoder);
+        case 2: { // ContentJSON
+            const length = decoding.readVarUint(decoder);
+            for (let i = 0; i < length; i++) {
+                const json = decoding.readVarString(decoder);
+                if (json !== "undefined") JSON.parse(json);
+            }
+            return length;
+        }
+        case 3: // ContentBinary
+            skipBytes(decoder, decoding.readVarUint(decoder));
+            return 1;
+        case 4: // ContentString
+            return skipString(decoder);
+        case 5: // ContentEmbed
+            JSON.parse(decoding.readVarString(decoder));
+            return 1;
+        case 6: // ContentFormat
+            skipString(decoder);
+            JSON.parse(decoding.readVarString(decoder));
+            return 1;
+        case 7: { // ContentType
+            const typeRef = decoding.readVarUint(decoder);
+            if (typeRef > 6) throw new Error(`Unknown type ref ${typeRef}`);
+            // Only YXmlElement and YXmlHook carry a name
+            if (typeRef === 3 || typeRef === 5) skipString(decoder);
+            return 1;
+        }
+        case 8: { // ContentAny
+            const length = decoding.readVarUint(decoder);
+            for (let i = 0; i < length; i++) {
+                skipAny(decoder);
+            }
+            return length;
+        }
+        case 9: // ContentDoc
+            skipString(decoder);
+            // Yjs reads properties of the options: undefined and null throw
+            if (decoder.arr[decoder.pos] >= 126) throw new Error("Subdoc without options");
+            skipAny(decoder);
+            return 1;
+        default:
+            throw new Error(`Unknown content ref ${contentRef}`);
+    }
+}
+
+/**
+ * Walks the struct section of a V1 update, leaving `decoder` at the
+ * delete-set that follows it.
+ *
+ * Yjs offers no way to the delete-set but `Y.decodeUpdate`, which keeps
+ * every struct with its content in one array, and `Y.parseUpdateMeta`
+ * still builds each struct (Item, IDs, content, a whole Y.Doc per subdoc
+ * reference) only to read its length. This walk allocates nothing for the
+ * structs, and still parses what Yjs could reject (UTF-8, JSON, value
+ * types), so it accepts no update Yjs refuses. It throws on anything it
+ * does not know: callers then ask Yjs.
+ *
+ * @param clockEnds - Receives each client's end clock, as `Y.parseUpdateMeta`
+ *                    reports it in `to`
+ * @param onRun - Receives each [from, to) range of contiguous clocks the
+ *                update holds; a Skip ends a range
+ */
+function skipStructs(
+    decoder: decoding.Decoder,
+    clockEnds?: Map<number, number>,
+    onRun?: (client: number, from: number, to: number) => void,
+): void {
+    const clients = decoding.readVarUint(decoder);
+    for (let i = 0; i < clients; i++) {
+        const structs = decoding.readVarUint(decoder);
+        const client = decoding.readVarUint(decoder);
+        let clock = decoding.readVarUint(decoder);
+        let runStart = clock;
+        for (let j = 0; j < structs; j++) {
+            const info = decoding.readUint8(decoder);
+            const contentRef = info & 0x1f;
+            if (info === 10 || contentRef === 0) { // Skip or GC
+                const length = decoding.readVarUint(decoder);
+                if (info === 10) {
+                    if (clock > runStart) onRun?.(client, runStart, clock);
+                    runStart = clock + length;
+                }
+                clock += length;
+                continue;
+            }
+            if ((info & 0x80) !== 0) skipID(decoder); // origin
+            if ((info & 0x40) !== 0) skipID(decoder); // right origin
+            if ((info & 0xc0) === 0) { // no origin: the parent is spelled out
+                if (decoding.readVarUint(decoder) === 1) {
+                    skipString(decoder);
+                } else {
+                    skipID(decoder);
+                }
+                if ((info & 0x20) !== 0) skipString(decoder); // parentSub
+            }
+            clock += skipContent(decoder, contentRef);
+        }
+        if (structs > 0) clockEnds?.set(client, clock);
+        if (clock > runStart) onRun?.(client, runStart, clock);
+    }
+}
+
+/** Reads the delete-set `decoder` points at, as Yjs does. */
+function readDeleteSet(decoder: decoding.Decoder): DeleteSet {
+    const ds = Y.createDeleteSet();
+    const clients = decoding.readVarUint(decoder);
+    for (let i = 0; i < clients; i++) {
+        const client = decoding.readVarUint(decoder);
+        const ranges = decoding.readVarUint(decoder);
+        if (ranges === 0) continue;
+        let items = ds.clients.get(client);
+        if (items === undefined) {
+            items = [];
+            ds.clients.set(client, items);
+        }
+        for (let j = 0; j < ranges; j++) {
+            items.push({ clock: decoding.readVarUint(decoder), len: decoding.readVarUint(decoder) });
+        }
+    }
+    return ds;
+}
+
+/**
+ * The delete-set of a V1 update, without materializing its structs.
+ *
+ * @throws when Yjs cannot parse the update
+ */
+export function decodeDeleteSet(update: Uint8Array): DeleteSet {
+    try {
+        const decoder = decoding.createDecoder(update);
+        skipStructs(decoder);
+        return readDeleteSet(decoder);
+    } catch (e) {
+        return Y.decodeUpdate(update).ds;
+    }
+}
+
+/**
+ * The clock ranges an update's structs hold and its delete-set, from one walk
+ * that materializes no struct. A range ends at a Skip, so unlike clock ends
+ * the ranges show the gaps of a merged update.
+ *
+ * @param onRun - Receives each [from, to) range, only for an update that
+ *                parses whole. Ranges of one client may touch.
+ * @returns The delete-set
+ * @throws when Yjs cannot parse the update
+ */
+export function decodeRunsAndDeletions(
+    update: Uint8Array,
+    onRun: (client: number, from: number, to: number) => void,
+): DeleteSet {
+    // Held back until the whole update has parsed: a corrupt one proves nothing
+    const runs: [number, number, number][] = [];
+    try {
+        const decoder = decoding.createDecoder(update);
+        skipStructs(decoder, undefined, (client, from, to) => runs.push([client, from, to]));
+        const ds = readDeleteSet(decoder);
+        for (const run of runs) onRun(...run);
+        return ds;
+    } catch (e) {
+        const { structs, ds } = Y.decodeUpdate(update);
+        for (const struct of structs) {
+            if (struct instanceof Y.Skip) continue;
+            const { client, clock } = struct.id;
+            onRun(client, clock, clock + struct.length);
+        }
+        return ds;
+    }
+}
 
 /**
  * Result of metadata extraction.
@@ -122,24 +383,32 @@ export function extractAllMetadata(update: Uint8Array): UpdateMetadata[] {
  * its struct tree.
  *
  * This is the hot-path replacement for `extractAllMetadata` + `clockEnd`:
- * `Y.parseUpdateMeta` walks the update with the lazy decoder (no
- * Item/content objects are allocated), which matters when the update is a
- * large merged blob — e.g. the debounced save after a long offline
- * session, or a snapshot-sized diff. The resulting map is identical to the
- * `clockEnd` values `extractAllMetadata` computes from the decoded structs.
+ * `skipStructs` walks the update without building any struct (`Y.parseUpdateMeta`
+ * builds each one, content included, to read its length), which matters when
+ * the update is a large merged blob — e.g. the debounced save after a long
+ * offline session, or a snapshot-sized diff. The resulting map is identical
+ * to the `clockEnd` values `extractAllMetadata` computes from the decoded
+ * structs.
  *
  * IMPORTANT: this must NOT be implemented with
  * `Y.encodeStateVectorFromUpdate`. That function answers "what document
  * state does this update produce from scratch" — for any update whose
  * structs do not start at clock 0 (i.e. every mid-life incremental save)
  * the leading gap makes the answer EMPTY, which silently disabled the
- * redundancy-skip metadata on all such updates. `parseUpdateMeta` reports
- * the actual [from, to) clock ranges the blob contains.
+ * redundancy-skip metadata on all such updates. The walk (like
+ * `parseUpdateMeta`) reports the clocks where the blob's structs end.
  *
  * @param update - The Yjs update blob to parse
  * @returns Map of clientID -> end clock. Empty map on parse error.
  */
 export function extractClockEnds(update: Uint8Array): Map<number, number> {
+    try {
+        const clockEnds = new Map<number, number>();
+        skipStructs(decoding.createDecoder(update), clockEnds);
+        return clockEnds;
+    } catch {
+        // Corrupt, or something only Yjs knows how to read: ask Yjs
+    }
     try {
         return Y.parseUpdateMeta(update).to;
     } catch (e) {
@@ -152,8 +421,9 @@ export function extractClockEnds(update: Uint8Array): Map<number, number> {
  * Whether a Yjs update carries any deletions.
  *
  * Clock metadata cannot answer this: a deletion adds no struct, so it never
- * moves a state vector. Decodes the whole blob, so it is meant for small
- * structs-empty updates such as a merge's `dsUpdate`.
+ * moves a state vector. Walks the blob's structs but reads the delete-set
+ * only up to its first range, so it is cheap for structs-empty updates such
+ * as a merge's `dsUpdate`, whose delete-set may be large.
  *
  * @param update - The Yjs update blob to inspect
  * @returns true when the delete-set is non-empty, or when the blob fails to
@@ -161,7 +431,15 @@ export function extractClockEnds(update: Uint8Array): Map<number, number> {
  */
 export function updateHasDeletions(update: Uint8Array): boolean {
     try {
-        return Y.decodeUpdate(update).ds.clients.size > 0;
+        const decoder = decoding.createDecoder(update);
+        skipStructs(decoder);
+        const clients = decoding.readVarUint(decoder);
+        for (let i = 0; i < clients; i++) {
+            decoding.readVarUint(decoder); // client
+            // A client with ranges settles it, one without holds nothing
+            if (decoding.readVarUint(decoder) > 0) return true;
+        }
+        return false;
     } catch (e) {
         console.warn("Failed to read update delete-set:", e);
         return true;
@@ -270,7 +548,7 @@ export function aggregateMetadata(metas: UpdateMetadata[]): {
  * ```
  */
 export function isUpdateRedundant(
-    localSVMap: Map<number, number>,
+    localSVMap: Pick<Map<number, number>, 'get'>,
     clientIDs: number[],
     clientClocks: number[]
 ): boolean {
@@ -389,7 +667,7 @@ export function deleteSetCoveredByBlobs(
             return true;
         }
         try {
-            unmerged.push(Y.decodeUpdate(blob).ds);
+            unmerged.push(decodeDeleteSet(blob));
         } catch (e) {
             // Corrupted server blob contributes nothing to coverage;
             // worst case we push a redundant (idempotent) diff.
@@ -416,11 +694,10 @@ export function deleteSetCoveredByBlobs(
  * exactly "the server's union contains it"; a range only partly on the
  * server is kept whole (re-deleting the rest is idempotent).
  *
- * The delete-set is read from the diff itself and its re-encoding must
- * match the diff's trailing bytes, so the split point is the diff's own;
- * otherwise, and on any error, the diff is returned unchanged. A blob that
- * fails to parse proves nothing, so the result only errs towards pushing
- * more.
+ * The delete-set is read from the diff itself, right behind its structs,
+ * so the split point is the diff's own. When it does not end the diff, and
+ * on any error, the diff is returned unchanged. A blob that fails to parse
+ * proves nothing, so the result only errs towards pushing more.
  *
  * @param diff - A V1 update, typically `Y.encodeStateAsUpdate(doc, serverSV)`
  * @param getServerBlobs - Lazily provides the server blobs whose delete-sets
@@ -430,13 +707,16 @@ export function deleteSetCoveredByBlobs(
  *          itself when none can be dropped
  */
 export function withoutServerDeletions(diff: Uint8Array, getServerBlobs: () => Uint8Array[]): Uint8Array {
+    // Nothing to strip: a large first push is not walked to find that out
+    if (!updateEndsWithDeletions(diff)) {
+        return diff;
+    }
     try {
-        const diffDs = Y.decodeUpdate(diff).ds;
-        if (diffDs.clients.size === 0) {
-            return diff;
-        }
-        const dsSection = encodeDeleteSet(diffDs);
-        if (!endsWith(diff, dsSection)) {
+        const decoder = decoding.createDecoder(diff);
+        skipStructs(decoder);
+        const structsEnd = decoder.pos;
+        const diffDs = readDeleteSet(decoder);
+        if (diffDs.clients.size === 0 || decoder.pos !== diff.byteLength) {
             return diff;
         }
 
@@ -447,7 +727,7 @@ export function withoutServerDeletions(diff: Uint8Array, getServerBlobs: () => U
         const serverDss: ReturnType<typeof Y.decodeUpdate>['ds'][] = [];
         for (const blob of getServerBlobs()) {
             try {
-                serverDss.push(Y.decodeUpdate(blob).ds);
+                serverDss.push(decodeDeleteSet(blob));
             } catch (e) {
                 // Corrupted server blob contributes nothing to coverage
                 continue;
@@ -458,7 +738,6 @@ export function withoutServerDeletions(diff: Uint8Array, getServerBlobs: () => U
             return diff;
         }
 
-        const structsEnd = diff.byteLength - dsSection.byteLength;
         const missingSection = encodeDeleteSet(missing);
         const trimmed = new Uint8Array(structsEnd + missingSection.byteLength);
         trimmed.set(diff.subarray(0, structsEnd));
@@ -516,19 +795,6 @@ function deletionsMissingFrom(
 function encodeDeleteSet(ds: ReturnType<typeof Y.decodeUpdate>['ds']): Uint8Array {
     const encoded = Y.encodeSnapshot(Y.createSnapshot(ds, new Map()));
     return encoded.subarray(0, encoded.byteLength - 1);
-}
-
-function endsWith(bytes: Uint8Array, suffix: Uint8Array): boolean {
-    const offset = bytes.byteLength - suffix.byteLength;
-    if (offset < 0) {
-        return false;
-    }
-    for (let i = 0; i < suffix.byteLength; i++) {
-        if (bytes[offset + i] !== suffix[i]) {
-            return false;
-        }
-    }
-    return true;
 }
 
 /**

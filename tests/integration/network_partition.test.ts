@@ -37,6 +37,8 @@ import { FireProvider } from '../../src/provider';
 import * as Y from 'yjs';
 import { setupEmulator, clearFirestore } from '../utils/emulator';
 import { getStableDate } from '../unit/prng';
+import { waitForConditionTruthy } from '../utils/wait';
+import { collection, getDocs as queryDocs } from '@firebase/firestore';
 
 describe('Issue 13: Network Partition During Sync', () => {
     let app: any;
@@ -65,11 +67,15 @@ describe('Issue 13: Network Partition During Sync', () => {
             maxWaitTime: 50
         });
 
-        await new Promise(r => setTimeout(r, 1000));
+        await waitForConditionTruthy(() => provider1.synced, { timeout: 10000 });
 
         doc1.getText('content').insert(0, 'DataBeforePartition');
 
-        await new Promise(r => setTimeout(r, 500));
+        // Only reads made after this save count as partitioned
+        await waitForConditionTruthy(
+            async () => !(await queryDocs(collection(db, path, 'updates'))).empty,
+            { timeout: 10000, message: 'First client should save before the partition' }
+        );
 
         // Now try to create second provider during "partition"
         mockControls.shouldFailGetDocs = true;
@@ -82,8 +88,8 @@ describe('Issue 13: Network Partition During Sync', () => {
             maxWaitTime: 50
         });
 
-        // Wait for sync to fail and potentially retry
-        await new Promise(r => setTimeout(r, 3000));
+        // Wait for sync to hit the partition
+        await waitForConditionTruthy(() => mockControls.failCount > 0, { timeout: 10000 });
 
         console.log(`Failed getDocs count: ${mockControls.failCount}`);
 
@@ -91,7 +97,7 @@ describe('Issue 13: Network Partition During Sync', () => {
         expect(provider2).toBeDefined();
 
         // After partition heals, should eventually sync (listener recovery)
-        await new Promise(r => setTimeout(r, 5000));
+        await waitForConditionTruthy(() => provider2.synced, { timeout: 15000, message: 'Retry should complete the sync' });
 
         const content = doc2.getText('content').toString();
         console.log(`Doc2 content after partition: "${content}"`);
@@ -117,7 +123,8 @@ describe('Issue 13: Network Partition During Sync', () => {
             path
         });
 
-        await new Promise(r => setTimeout(r, 2000));
+        // The first attempt has failed and a retry has completed
+        await waitForConditionTruthy(() => mockControls.failCount > 0 && provider.synced, { timeout: 8000 });
 
         // Local data should still be intact
         const localContent = doc1.getText('local').toString();

@@ -262,6 +262,27 @@ describe('automatic compaction backs off after failures retrying cannot fix', ()
         expect(compactMock).toHaveBeenCalledTimes(2);
     });
 
+    it('pauses briefly at the hard cap while another client holds the lock', async () => {
+        compactMock.mockResolvedValue(lockBusy);
+        provider = await createSyncedProvider();
+
+        for (let i = 0; i < 8; i++) await deliverUpdates(HARD_CAP + i, i);
+        expect(compactMock).toHaveBeenCalledTimes(1);
+
+        await vi.advanceTimersByTimeAsync(2 * DEFAULTS.COMPACTION_CONTENDED_PAUSE_MS);
+        await deliverUpdates(HARD_CAP);
+        expect(compactMock).toHaveBeenCalledTimes(2);
+        expect(events).toEqual([]);
+    });
+
+    it('does not pause the client that is draining the backlog', async () => {
+        compactMock.mockResolvedValue(compacted);
+        provider = await createSyncedProvider();
+
+        for (let i = 0; i < 3; i++) await deliverUpdates(HARD_CAP + i);
+        expect(compactMock).toHaveBeenCalledTimes(3);
+    });
+
     it('ends the pause when another client deletes update documents', async () => {
         compactMock.mockResolvedValue(failed(poisonPill()));
         provider = await createSyncedProvider();

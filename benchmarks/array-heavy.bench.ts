@@ -115,7 +115,16 @@ const SCENARIOS: Scenario[] = [
     },
 ];
 
+// Scenarios are deterministic: tests that share one simulate it once
+const results = new Map<Scenario, ReturnType<typeof simulateScenario>>();
+
 function runScenario(s: Scenario) {
+    let result = results.get(s);
+    if (!result) results.set(s, result = simulateScenario(s));
+    return result;
+}
+
+function simulateScenario(s: Scenario) {
     const plain = simulateChurnWorkload({ ...s, compact: (blobs) => Y.mergeUpdates(blobs) });
     const gc = simulateChurnWorkload({ ...s, compact: (blobs) => mergeUpdatesCore(blobs, { gc: true }) });
     return { plain, gc };

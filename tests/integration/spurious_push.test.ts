@@ -133,9 +133,10 @@ describe('Spurious push prevention', () => {
         expect(doc.getText('t').toString()).toBe('world');
 
         // Session 2: reconnect — the deletion must be pushed
+        const countBefore = await countUpdates(path);
         const provider2 = createProvider(doc, path);
         await waitForConditionTruthy(() => provider2.synced, { timeout: 30000 });
-        await new Promise(r => setTimeout(r, 1000));
+        await waitForConditionGreaterThan(() => countUpdates(path), countBefore, { timeout: 30000 });
         await provider2.destroy();
 
         // A fresh client must observe the deletion

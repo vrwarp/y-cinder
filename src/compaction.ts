@@ -65,6 +65,7 @@ import {
     deleteField,
     limit,
     DocumentReference,
+    QuerySnapshot,
     Timestamp,
 } from "@firebase/firestore";
 import { ref, deleteObject, getBytes, FirebaseStorage } from "@firebase/storage";
@@ -81,6 +82,7 @@ import {
     foldSnapshotPath,
     foldTailBaseClocks,
     foldTailPath,
+    minMergedBytes,
     nextSnapshotVersion,
     planHistoryDoc,
     planUpdateDoc,
@@ -96,7 +98,7 @@ import { DEFAULTS, FIRESTORE_PATHS, TestHooks } from "./types";
 import { wait, calculateBackoff, generateSessionId, writeStateVector } from "./utils";
 import { acquireLock, releaseLock } from "./locking";
 import { mergeUpdatesWithMetaAsync } from "./merge-utils";
-import { uploadBlob, deleteUpdateBlobs, UpdateBlobReclaim } from "./storage-blobs";
+import { uploadBlob, deleteUpdateBlobs, overdueReclaims, reclaimTimers, UpdateBlobReclaim } from "./storage-blobs";
 import { updateHasDeletions } from "./update-metadata";
 import { isPermanentDownloadError } from "./sync-policy";
 
@@ -163,6 +165,14 @@ export interface CompactionContext {
      */
     deferredUpdateBlobs?: UpdateBlobReclaim[];
     /**
+     * Called (on each attempt) once the cycle holds the lock and has
+     * something to compact, before it commits anything. The provider
+     * pauses its history listener here, not up front: resuming costs a
+     * new query, and of all the clients a threshold crossing triggers,
+     * only the lock winner compacts.
+     */
+    onWorkFound?: () => void;
+    /**
      * Test seam: inline cap for the delete-set fingerprint field.
      * Defaults to DEFAULTS.MAX_DELETE_SET_FIELD_BYTES.
      * @internal
@@ -186,6 +196,32 @@ export interface CompactionResult {
     error?: Error;
     /** Version number of the snapshot that was replaced (for garbage collection) */
     previousVersion?: number;
+}
+
+/** Storage-backed updates one cycle downloads at the same time. */
+const MAX_PARALLEL_DOWNLOADS = 6;
+
+/**
+ * `Promise.all(items.map(fn))` with at most `limit` calls pending. Rejects
+ * with the first failure and starts no further calls after it.
+ */
+async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+    const results = new Array<R>(items.length);
+    let next = 0;
+    let failed = false;
+    const worker = async () => {
+        while (!failed && next < items.length) {
+            const index = next++;
+            try {
+                results[index] = await fn(items[index]);
+            } catch (e) {
+                failed = true;
+                throw e;
+            }
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+    return results;
 }
 
 /**
@@ -227,16 +263,20 @@ export async function compact(
     ctx: CompactionContext,
     attempt: number = 1
 ): Promise<CompactionResult> {
-    const { db, path, uid, lockTTL, compactionLimit, testHooks, cachedClockOffset, storage } = ctx;
-    const historyFoldThreshold = (ctx.historyFoldThreshold ?? DEFAULTS.HISTORY_FOLD_THRESHOLD) + (ctx.beforeSquash ? 1 : 0);
+    const { db, path, uid, lockTTL, cachedClockOffset, storage } = ctx;
 
     // The blobs earlier cycles left for this one: a peer's download that
     // raced their commit has had until now to finish (see
     // reclaimUpdateBlobs). Awaited before the updates are listed, so a
     // pointer re-sent meanwhile has its blob back first (see
     // deleteUpdateBlobs).
+    if (ctx.deferredUpdateBlobs) {
+        await overdueReclaims.get(ctx.deferredUpdateBlobs);
+    }
     if (ctx.deferredUpdateBlobs?.length) {
-        await deleteUpdateBlobs(storage, ctx.deferredUpdateBlobs.splice(0));
+        // What an unreachable Storage kept from being deleted waits for the
+        // next cycle: forgotten here, it would stay in billed Storage for good
+        ctx.deferredUpdateBlobs.push(...await deleteUpdateBlobs(storage, ctx.deferredUpdateBlobs.splice(0)));
     }
 
     // 1. Distributed Gate: Try to become the Leader
@@ -245,6 +285,49 @@ export async function compact(
     if (!hasLock) {
         return { success: true, type: 'none', updatesCompacted: 0, historySegmentsMerged: 0 };
     }
+
+    const replacedBlobs: string[] = [];
+    let failure: unknown;
+    try {
+        return await runLockedCycle(ctx, replacedBlobs);
+    } catch (e) {
+        failure = e;
+    } finally {
+        // Nothing names the replaced blobs any more: deleting them needs no
+        // lock, so other clients do not wait for it.
+        await Promise.all([
+            releaseLock({ db, path, uid }),
+            ...replacedBlobs.map(async (oldPath) => {
+                try {
+                    await deleteObject(ref(storage, oldPath));
+                    console.log(`Garbage collected old blob: ${oldPath}`);
+                } catch (err) {
+                    console.warn(`Failed to garbage collect old blob ${oldPath} for ${path}`, err);
+                }
+            }),
+        ]);
+    }
+
+    // Retried once the lock is released (another client may take over
+    // during the backoff). The failed cycle has returned, so its O(document)
+    // buffers are free while the retry backs off and downloads its own.
+    return handleCompactionError(ctx, failure, attempt);
+}
+
+/**
+ * One attempt at a compaction cycle, run while this client holds the lock.
+ * Throws when the attempt fails; compact() then decides about a retry.
+ *
+ * @param replacedBlobs - Receives the blobs a committed fold replaced, for
+ *                        compact() to delete.
+ */
+async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): Promise<CompactionResult> {
+    const { db, path, uid, compactionLimit, testHooks, storage } = ctx;
+    const historyFoldThreshold = (ctx.historyFoldThreshold ?? DEFAULTS.HISTORY_FOLD_THRESHOLD) + (ctx.beforeSquash ? 1 : 0);
+    // Blobs this cycle uploaded, until a committed main document names them.
+    let uncommittedBlobs: string[] = [];
+    // The snapshot blob this cycle's transaction tried to commit, if it got that far.
+    let attemptedSnapshot: string | null = null;
 
     try {
         // Fetch work items.
@@ -257,7 +340,7 @@ export async function compact(
             orderBy('createdAt', 'asc'),
             limit(updateLimit)
         );
-        const updatesSnap = await getDocs(updatesQ);
+        let updatesSnap: QuerySnapshot | null = await getDocs(updatesQ);
 
         // One row past the cap: it is never merged, it only reveals that
         // history extends beyond what this cycle can fold.
@@ -270,7 +353,7 @@ export async function compact(
         // fetches them; a delta cycle just counts the segments (STEP 3).
         // With no update documents there is nothing to delta: fetch them
         // now, which also detects a cycle with nothing to do.
-        const prefetchedHistory = updatesSnap.empty ? await getDocs(historyQ) : null;
+        let prefetchedHistory: QuerySnapshot | null = updatesSnap.empty ? await getDocs(historyQ) : null;
 
         // The number of history segments, for the decisions that need only
         // that: from the prefetched payloads when there are any, otherwise
@@ -293,9 +376,10 @@ export async function compact(
             return { success: true, type: 'none', updatesCompacted: 0, historySegmentsMerged: 0 };
         }
 
-        if (updatesSnap.empty && prefetchedHistory.empty) {
+        if (updatesSnap.empty && prefetchedHistory?.empty) {
             return { success: true, type: 'none', updatesCompacted: 0, historySegmentsMerged: 0 };
         }
+        ctx.onWorkFound?.();
 
         // Only committed documents. The query also returns this client's
         // own writes the server has not acknowledged yet (latency
@@ -328,19 +412,23 @@ export async function compact(
         // The Storage blob of every pointer document read above, by
         // document path: reclaimed once a committed transaction deletes
         // the pointer (see reclaimUpdateBlobs).
-        const updateBlobs = new Map<string, string>();
+        const updateBlobs = new Map<string, UpdateBlobSource>();
 
         // Use the data already returned by the queries. Update and
         // history documents are immutable (only ever created or deleted),
         // so neither this step nor the commit transaction re-fetches them
         // (see "Deletion" in the module header): that would only double
-        // the read cost. Storage-backed payloads are downloaded in parallel.
-        const updateResults = await Promise.all(updateDocs.map(async (uDoc) => {
+        // the read cost. Storage-backed payloads are downloaded in parallel,
+        // a few at a time: each is about 1 MB or more, and up to
+        // MAX_COMPACTION_UPDATES of them sharing one connection can all run
+        // into the Storage retry limit together. The first failure aborts
+        // the cycle, so it also stops the downloads not started yet.
+        const updateResults = await mapWithConcurrency(updateDocs, MAX_PARALLEL_DOWNLOADS, async (uDoc) => {
             const data = uDoc.data() as Record<string, any>;
             const plan = planUpdateDoc(data, currentEpoch);
             const blobPath = updateBlobPath(data);
             if (blobPath !== null) {
-                updateBlobs.set(uDoc.ref.path, blobPath);
+                updateBlobs.set(uDoc.ref.path, { blobPath, ownWrite: data.createdBy === uid });
             }
 
             if (plan.kind === 'stale') {
@@ -376,7 +464,7 @@ export async function compact(
                 };
             }
             return null;
-        }));
+        });
         const updatesToProcess = updateResults.filter((u): u is { ref: DocumentReference; data: Uint8Array; createdAt: Timestamp } => u !== null);
 
         // === STEP 3: Choose compaction mode ===
@@ -417,9 +505,31 @@ export async function compact(
             // Segment would not fit inline — fall through to a full fold.
         }
 
+        let baseSnapshot = null as Uint8Array | null;
+        const loadBase = async (): Promise<void> => {
+            if (baseStoragePath) {
+                try {
+                    // Not named: a const of this block would stay in the frame,
+                    // and keep the blob alive, until the cycle ends.
+                    baseSnapshot = new Uint8Array(await getBytes(ref(storage, baseStoragePath)));
+                } catch (e) {
+                    console.error("Compaction failed to download base snapshot from storage", e);
+                    // Cannot safely compact without base state
+                    throw await blobDownloadError(db, e, mainRef, (data) => readMainDocState(data).baseStoragePath, baseStoragePath);
+                }
+            } else if (baseInline) {
+                baseSnapshot = baseInline.toUint8Array();
+            }
+        };
+
         // A fold merges the segments themselves, so it needs their payloads.
-        const historySnaps = prefetchedHistory ?? await getDocs(historyQ);
-        const historyTruncated = historySnaps.docs.length > DEFAULTS.MAX_COMPACTION_HISTORY;
+        // With updates to merge the fold is certain, so its base downloads
+        // meanwhile; without any, the segments decide whether one is due.
+        let [historySnaps]: [QuerySnapshot | null, void | null] = await Promise.all([
+            prefetchedHistory ?? getDocs(historyQ),
+            updatesToProcess.length > 0 ? loadBase() : null,
+        ]);
+        const historyTruncated = historySnaps.size > DEFAULTS.MAX_COMPACTION_HISTORY;
         const historyDocs = historySnaps.docs.slice(0, DEFAULTS.MAX_COMPACTION_HISTORY);
 
         const historyToMerge = historyDocs
@@ -441,24 +551,6 @@ export async function compact(
             })
             .filter((h): h is { ref: DocumentReference; val: Uint8Array } => h !== null);
 
-        // Nothing new to add: a fold would only re-merge base + history at
-        // O(document) cost, so unless one is due the cycle ends here (late
-        // lock winners, app compact() calls and squash() arrive with
-        // nothing pending). Old-epoch documents are still removed.
-        if (updatesToProcess.length === 0 && !shouldFoldWithoutUpdates({
-            hasBase,
-            historyCount: historyToMerge.length,
-            historyTruncated,
-            historyFoldThreshold,
-        })) {
-            if (staleRefs.length > 0) {
-                const deletedRefs = await deleteStaleEpochDocs(db, path, uid, staleRefs);
-                await reclaimUpdateBlobs(ctx, blobsOf(updateBlobs, deletedRefs, updatesToProcess));
-                return { success: true, type: 'none' as const, updatesCompacted: staleRefs.length, historySegmentsMerged: 0 };
-            }
-            return { success: true, type: 'none' as const, updatesCompacted: 0, historySegmentsMerged: 0 };
-        }
-
         // A fold must merge a per-client prefix of the document. When
         // history extends past what one fold can merge, the pending updates
         // are newer than the segments left behind, so folding them in would
@@ -469,20 +561,30 @@ export async function compact(
         // wait for a later cycle.
         const updatesToFold = historyTruncated ? [] : updatesToProcess;
 
-        // === FOLD: download base, merge all, upload new snapshot ===
-        let baseSnapshot: Uint8Array | null = null;
-        if (baseStoragePath) {
-            try {
-                const storageRef = ref(storage, baseStoragePath);
-                const buffer = await getBytes(storageRef);
-                baseSnapshot = new Uint8Array(buffer);
-            } catch (e) {
-                console.error("Compaction failed to download base snapshot from storage", e);
-                // Cannot safely compact without base state
-                throw await blobDownloadError(db, e, mainRef, (data) => readMainDocState(data).baseStoragePath, baseStoragePath);
+        // Nothing new to add: a fold would only re-merge base + history at
+        // O(document) cost, so unless one is due the cycle ends here (late
+        // lock winners, app compact() calls and squash() arrive with
+        // nothing pending). So does a fold left with nothing to merge, as
+        // the oldest segments all belong to an old epoch: it would upload a
+        // snapshot no commit follows. Old-epoch documents are still removed.
+        const nothingToFold = updatesToFold.length === 0 && historyToMerge.length === 0;
+        if (nothingToFold || (updatesToProcess.length === 0 && !shouldFoldWithoutUpdates({
+            hasBase,
+            historyCount: historyToMerge.length,
+            historyTruncated,
+            historyFoldThreshold,
+        }))) {
+            if (staleRefs.length > 0) {
+                const deletedRefs = await deleteStaleEpochDocs(db, path, uid, staleRefs);
+                await reclaimUpdateBlobs(ctx, blobsOf(updateBlobs, deletedRefs, updatesToProcess));
+                return { success: true, type: 'none' as const, updatesCompacted: staleRefs.length, historySegmentsMerged: 0 };
             }
-        } else if (baseInline) {
-            baseSnapshot = baseInline.toUint8Array();
+            return { success: true, type: 'none' as const, updatesCompacted: 0, historySegmentsMerged: 0 };
+        }
+
+        // === FOLD: download base, merge all, upload new snapshot ===
+        if (updatesToProcess.length === 0) {
+            await loadBase();
         }
 
         // GC (default on) rewrites the merged result so deleted-item content
@@ -505,26 +607,37 @@ export async function compact(
         // gap, or the client holding the missing range never pushes it.
         const tailSources = [...historyToMerge.map(h => h.val), ...updatesToFold.map(u => u.data)];
         const allContent = [...(baseSnapshot ? [baseSnapshot] : []), ...tailSources];
-        let candidate: Uint8Array;
+        const mergedUpdateRefs = updatesToFold.map(u => u.ref);
+        const mergedHistoryRefs = historyToMerge.map(h => h.ref);
+        const publishTail = baseSnapshot !== null && mainState.baseStateVector !== null;
+        // The query results hold every payload once more (the SDK keeps a
+        // Bytes field as a binary string): drop them before the merge, where
+        // memory peaks, and the uploads.
+        updatesSnap = prefetchedHistory = historySnaps = null;
+        updateDocs.length = historyDocs.length = 0;
+        let candidate: Uint8Array | null;
         let stateVectorB64: string;
         let deleteSetUpdate: Uint8Array | null = null;
         let oversizedDeleteSet: Uint8Array | null = null;
         try {
-            const merged = await mergeUpdatesWithMetaAsync(allContent, { gc: ctx.gc !== false, snapshot: true });
-            candidate = merged.result;
-            stateVectorB64 = toBase64(merged.stateVector);
+            // Taken apart right away: a const of this block would stay in the
+            // frame, and keep the candidate alive, until the cycle ends.
+            let dsUpdate: Uint8Array;
+            let stateVector: Uint8Array;
+            ({ result: candidate, stateVector, dsUpdate } = await mergeUpdatesWithMetaAsync(allContent, { gc: ctx.gc !== false, snapshot: true }));
+            stateVectorB64 = toBase64(stateVector);
 
             // The structs-empty delete-set fingerprint is stored inline on
             // the main document: it lets clients that already cover the
             // snapshot's state vector skip downloading the blob while still
             // proving their deletions are on the server.
             if (deleteSetFitsInline({
-                deleteSetBytes: merged.dsUpdate.byteLength,
+                deleteSetBytes: dsUpdate.byteLength,
                 stateVectorB64Length: stateVectorB64.length,
                 maxFieldBytes: ctx.maxDeleteSetFieldBytes ?? DEFAULTS.MAX_DELETE_SET_FIELD_BYTES,
                 inlineLimit: DEFAULTS.INLINE_UPDATE_LIMIT,
             })) {
-                deleteSetUpdate = merged.dsUpdate;
+                deleteSetUpdate = dsUpdate;
             } else {
                 // Too large to inline beside the state vector (very old,
                 // deletion-heavy or many-client document). Offload to Cloud
@@ -532,7 +645,7 @@ export async function compact(
                 // every reconnecting client fails the push-guard coverage
                 // proof and writes a spurious O(delete-set) update document
                 // on every boot, forever.
-                oversizedDeleteSet = merged.dsUpdate;
+                oversizedDeleteSet = dsUpdate;
             }
         } catch (decodeErr) {
             throw new Error(
@@ -540,57 +653,90 @@ export async function compact(
             );
         }
 
+        // The merged inputs are another O(document) copy, and the uploads
+        // below can take minutes on a slow link. Only the tail still needs
+        // its sources, and the blob reclaim the storage-backed payloads.
+        const reclaimable = updatesToProcess.filter(u => updateBlobs.has(u.ref.path));
+        baseSnapshot = null;
+        for (const inputs of [allContent, updateResults, updatesToProcess, updatesToFold, historyToMerge]) {
+            inputs.length = 0;
+        }
+        if (!publishTail) {
+            tailSources.length = 0;
+        }
+
         const nextVersion = nextSnapshotVersion(currentVersion);
         const attemptId = generateSessionId();
         const storagePath = foldSnapshotPath(path, nextVersion, attemptId);
 
         // Upload candidate blob to Cloud Storage first
-        // It is safe to upload first because if transaction fails, it just leaves an orphaned file that we ignore.
+        // It is safe to upload first because if transaction fails, it just leaves an orphaned file that nothing
+        // names (deleted below, see discardFoldBlobs).
         // The path is unique to this attempt: if we lose the lock while
         // uploading, another client may commit the same version, and a
         // version-derived name would let our late upload replace its blob.
         // The blob is gzipped in the merge worker (about 3x smaller); the
         // metadata above was derived from the raw candidate.
-        await uploadBlob(storage, storagePath, candidate);
+        //
+        // The blobs do not depend on each other, so they upload together:
+        // the lock is held meanwhile, and a fold that outlives its lease
+        // must start over. All of them settle before a failure is thrown,
+        // so none is still on its way when the others are discarded.
+        const candidateBytes = candidate.byteLength;
+        const snapshotUpload = uploadBlob(storage, storagePath, candidate)
+            .then(() => { uncommittedBlobs.push(storagePath); });
 
-        let deleteSetStoragePath: string | null = null;
-        if (oversizedDeleteSet) {
-            deleteSetStoragePath = foldDeleteSetPath(path, nextVersion, attemptId);
-            await uploadBlob(storage, deleteSetStoragePath, oversizedDeleteSet);
-        }
+        const deleteSetStoragePath = oversizedDeleteSet ? foldDeleteSetPath(path, nextVersion, attemptId) : null;
+        const deleteSetUpload = oversizedDeleteSet && deleteSetStoragePath
+            ? uploadBlob(storage, deleteSetStoragePath, oversizedDeleteSet)
+                .then(() => { uncommittedBlobs.push(deleteSetStoragePath); })
+            : null;
 
         // A client that held the replaced snapshot lacks only what this
         // fold merges on top of it. Publish that tail beside the snapshot
         // so such a client can catch up without downloading the snapshot.
-        const foldTail = baseSnapshot && mainState.baseStateVector
-            ? await publishFoldTail({
+        const tailUpload = publishTail && mainState.baseStateVector
+            ? publishFoldTail({
                 storage,
                 storagePath: foldTailPath(path, nextVersion, attemptId),
                 sources: tailSources,
                 baseStateVector: mainState.baseStateVector,
-                snapshotBytes: candidate.byteLength,
+                snapshotBytes: candidateBytes,
                 stateVectorB64Length: stateVectorB64.length,
                 inlineDeleteSetBytes: deleteSetUpdate?.byteLength ?? 0,
             })
             : null;
 
+        // Another O(document) buffer the commit does not need
+        candidate = null;
+        await Promise.allSettled([snapshotUpload, deleteSetUpload, tailUpload]);
+        const foldTail = await tailUpload;
+        tailSources.length = 0;
+        if (foldTail) {
+            uncommittedBlobs.push(foldTail.storagePath);
+        }
+        await snapshotUpload;
+        await deleteSetUpload;
+
         // === STEP 4: Transaction ===
+        attemptedSnapshot = storagePath;
         const { result, deletedRefs } = await performCompactionTransaction({
             db,
             path,
             uid,
-            verifiedUpdateRefs: updatesToFold.map(u => u.ref),
-            verifiedHistoryRefs: historyToMerge.map(h => h.ref),
+            verifiedUpdateRefs: mergedUpdateRefs,
+            verifiedHistoryRefs: mergedHistoryRefs,
             staleRefs,
             storagePath,
-            candidate,
+            candidateBytes,
             stateVectorB64,
             deleteSetUpdate,
             deleteSetStoragePath,
             foldTail,
             expectedVersion: currentVersion,
         });
-        await reclaimUpdateBlobs(ctx, blobsOf(updateBlobs, deletedRefs, updatesToProcess));
+        uncommittedBlobs = [];
+        await reclaimUpdateBlobs(ctx, blobsOf(updateBlobs, deletedRefs, reclaimable));
 
         // Garbage Collect Old Storage Snapshot (and its delete-set and tail blobs,
         // plus any an older client's fold replaced without deleting them).
@@ -601,22 +747,61 @@ export async function compact(
         // every writer of these fields bumps it, so they still describe what
         // we replaced.
         if (result.success && result.type === 'snapshot') {
-            for (const oldPath of blobsReplacedByFold(mainState, [storagePath, deleteSetStoragePath, foldTail?.storagePath ?? null])) {
-                try {
-                    await deleteObject(ref(storage, oldPath));
-                    console.log(`Garbage collected old blob: ${oldPath}`);
-                } catch (err) {
-                    console.warn(`Failed to garbage collect old blob ${oldPath} for ${path}`, err);
-                }
-            }
+            replacedBlobs.push(...blobsReplacedByFold(mainState, [storagePath, deleteSetStoragePath, foldTail?.storagePath ?? null]));
         }
 
         return result;
 
-    } catch (e: any) {
-        return await handleCompactionError(ctx, e, attempt);
-    } finally {
-        await releaseLock({ db, path, uid });
+    } catch (e) {
+        if (uncommittedBlobs.length > 0) {
+            await discardFoldBlobs(ctx, uncommittedBlobs, attemptedSnapshot);
+        }
+        throw e;
+    }
+}
+
+/**
+ * Deletes the blobs of a fold that failed after uploading them. Their names
+ * are unique to the attempt, so nothing else ever reads or deletes them:
+ * left alone, every failed attempt kept a whole snapshot in billed Storage
+ * forever.
+ *
+ * A commit that failed here may still have landed (its ack was lost), and
+ * the blobs are then the live snapshot. So once a commit was attempted, the
+ * server's main document is read first and the blobs go only if it does not
+ * name them. That read also rewrites the lock while it is ours: a commit
+ * still in flight verifies the lock document it read, and can no longer
+ * land after the check.
+ *
+ * Best effort: a failure only leaves the orphans, and the cycle fails with
+ * its own error either way.
+ *
+ * @param blobPaths - The uploaded blobs
+ * @param attemptedSnapshot - The snapshot blob the fold's transaction tried
+ *                            to commit, or null when it never started
+ */
+async function discardFoldBlobs(
+    ctx: Pick<CompactionContext, 'db' | 'path' | 'uid' | 'storage'>,
+    blobPaths: string[],
+    attemptedSnapshot: string | null
+): Promise<void> {
+    const { db, path, uid, storage } = ctx;
+    try {
+        if (attemptedSnapshot !== null) {
+            const committed = await runTransaction(db, async (transaction) => {
+                const lockRef = doc(db, path, FIRESTORE_PATHS.LOCK_COMPACTION);
+                const lockSnap = await transaction.get(lockRef);
+                const mainSnap = await transaction.get(doc(db, path));
+                if (lockSnap.exists() && lockSnap.data().owner === uid) {
+                    transaction.update(lockRef, { createdAt: serverTimestamp() });
+                }
+                return mainSnap.exists() && mainSnap.data().snapshotStoragePath === attemptedSnapshot;
+            });
+            if (committed) return;
+        }
+        await Promise.all(blobPaths.map(blobPath => deleteObject(ref(storage, blobPath))));
+    } catch (err) {
+        console.warn(`Failed to discard the blobs of a failed fold for ${path}`, err);
     }
 }
 
@@ -656,6 +841,13 @@ async function tryDeltaCompaction(params: {
     epoch: number;
 }): Promise<CommittedCompaction | null> {
     const { db, path, uid, updatesToProcess, staleRefs, epoch } = params;
+    const updates = updatesToProcess.map(u => u.data);
+
+    // With an offloaded update pending no segment can fit: leave the
+    // backlog to the fold instead of merging it once more for nothing.
+    if (!deltaSegmentFitsInline(minMergedBytes(updates), 0, DEFAULTS.INLINE_UPDATE_LIMIT)) {
+        return null;
+    }
 
     // Merge + validate + derive the segment's state vector (clock ends per
     // client — what the sync layer's redundancy checks consume). gc is
@@ -663,7 +855,7 @@ async function tryDeltaCompaction(params: {
     // the base snapshot, so a GC rebuild would find missing dependencies
     // and fall back to the plain merge anyway — no point paying for the
     // attempt.
-    const merged = await mergeUpdatesWithMetaAsync(updatesToProcess.map(u => u.data), { gc: false });
+    const merged = await mergeUpdatesWithMetaAsync(updates, { gc: false });
 
     const segmentB64Sv = toBase64(merged.stateVector);
 
@@ -675,7 +867,30 @@ async function tryDeltaCompaction(params: {
     // skip this segment as covered (see buildDeltaSegmentDoc).
     const hasDeletions = updateHasDeletions(merged.dsUpdate);
 
+    // Outside the transaction body, which the SDK re-runs: the segment
+    // keeps its id across runs, and the payload is converted once.
+    const segmentRef = doc(collection(db, path, FIRESTORE_PATHS.HISTORY));
+    const segment = Bytes.fromUint8Array(merged.result);
+    const committed: CommittedCompaction = {
+        result: {
+            success: true,
+            type: 'history' as const,
+            updatesCompacted: updatesToProcess.length,
+            historySegmentsMerged: 0,
+        },
+        deletedRefs: [...updatesToProcess.map(u => u.ref), ...staleRefs],
+    };
+    let isRerun = false;
+
     return await runTransaction(db, async (transaction) => {
+        // A re-run follows a rejected commit, or one that landed but whose
+        // response was lost. Committing the latter again would write a
+        // second copy of the segment, or move the first one's startTime.
+        if (isRerun && (await transaction.get(segmentRef)).exists()) {
+            return committed;
+        }
+        isRerun = true;
+
         // Kill switch: bail if the lock was lost (another client may be
         // mid-fold and about to delete the same update documents).
         const lockRef = doc(db, path, FIRESTORE_PATHS.LOCK_COMPACTION);
@@ -684,10 +899,9 @@ async function tryDeltaCompaction(params: {
             throw new Error("Lock lost or expired during compaction phase - Aborting write.");
         }
 
-        const segmentRef = doc(collection(db, path, FIRESTORE_PATHS.HISTORY));
         transaction.set(segmentRef, {
             ...buildDeltaSegmentDoc({ stateVectorB64: segmentB64Sv, hasDeletions, uid, epoch }),
-            segment: Bytes.fromUint8Array(merged.result),
+            segment,
             startTime: serverTimestamp(),
         });
         // Deleted without re-reading: the segment holds every one of them,
@@ -698,15 +912,7 @@ async function tryDeltaCompaction(params: {
 
         console.log(`Delta-compacted ${updatesToProcess.length} updates into history segment (${merged.result.byteLength} bytes)`);
 
-        return {
-            result: {
-                success: true,
-                type: 'history' as const,
-                updatesCompacted: updatesToProcess.length,
-                historySegmentsMerged: 0,
-            },
-            deletedRefs: [...updatesToProcess.map(u => u.ref), ...staleRefs],
-        };
+        return committed;
     });
 }
 
@@ -749,6 +955,12 @@ async function publishFoldTail(params: {
     if (sources.length === 0) {
         return null;
     }
+    const budget = { snapshotBytes, stateVectorB64Length, inlineDeleteSetBytes, inlineLimit: DEFAULTS.INLINE_UPDATE_LIMIT };
+    // Not even the smallest tail these sources can make would be published
+    // (the first folds, or a large import): skip the merge.
+    if (!shouldPublishFoldTail({ ...budget, tailBytes: minMergedBytes(sources), tailFieldsLength: storagePath.length })) {
+        return null;
+    }
     try {
         // gc off, as for a delta segment: the tail references structs that
         // live in the base. The merge also validates it and yields the
@@ -759,12 +971,9 @@ async function publishFoldTail(params: {
             Y.decodeStateVector(tail.stateVector),
         )));
         if (!shouldPublishFoldTail({
+            ...budget,
             tailBytes: tail.result.byteLength,
-            snapshotBytes,
             tailFieldsLength: baseClocks.length + storagePath.length,
-            stateVectorB64Length,
-            inlineDeleteSetBytes,
-            inlineLimit: DEFAULTS.INLINE_UPDATE_LIMIT,
         })) {
             return null;
         }
@@ -789,28 +998,42 @@ async function performCompactionTransaction(params: {
     verifiedHistoryRefs: DocumentReference[];
     staleRefs: DocumentReference[];
     storagePath: string;
-    candidate: Uint8Array;
+    candidateBytes: number;
     stateVectorB64: string;
     deleteSetUpdate: Uint8Array | null;
     deleteSetStoragePath: string | null;
     foldTail: FoldTail | null;
     expectedVersion: number;
 }): Promise<CommittedCompaction> {
-    const { db, path, uid, verifiedUpdateRefs, verifiedHistoryRefs, staleRefs, storagePath, candidate, stateVectorB64, deleteSetUpdate, deleteSetStoragePath, foldTail, expectedVersion } = params;
+    const { db, path, uid, verifiedUpdateRefs, verifiedHistoryRefs, staleRefs, storagePath, candidateBytes, stateVectorB64, deleteSetUpdate, deleteSetStoragePath, foldTail, expectedVersion } = params;
 
     return await runTransaction(db, async (transaction) => {
-        // === STEP A: THE KILL SWITCH ===
+        const mainRef = doc(db, path);
         const lockRef = doc(db, path, FIRESTORE_PATHS.LOCK_COMPACTION);
-        const lockSnap = await transaction.get(lockRef);
+        const [lockSnap, mainSnap] = await Promise.all([transaction.get(lockRef), transaction.get(mainRef)]);
 
+        // The SDK re-runs this body when the response to a commit was lost.
+        // The snapshot path is unique to this attempt, so a main document
+        // that names it proves that commit landed, deletes included. Taken
+        // for a version race, the cycle would report a failure and leave
+        // every blob it replaced in Storage.
+        if (mainSnap.exists() && mainSnap.data()?.snapshotStoragePath === storagePath) {
+            return {
+                result: buildSnapshotResult({
+                    updatesCompacted: verifiedUpdateRefs.length,
+                    historySegmentsMerged: verifiedHistoryRefs.length,
+                    currentVersion: expectedVersion,
+                }),
+                deletedRefs: [...verifiedUpdateRefs, ...verifiedHistoryRefs, ...staleRefs],
+            };
+        }
+
+        // === STEP A: THE KILL SWITCH ===
         if (!lockSnap.exists() || lockSnap.data().owner !== uid) {
             throw new Error("Lock lost or expired during compaction phase - Aborting write.");
         }
 
-        // === STEP B: Read current state & verify version ===
-        const mainRef = doc(db, path);
-        const mainSnap = await transaction.get(mainRef);
-
+        // === STEP B: Verify version ===
         let currentVersion = 0;
         if (mainSnap.exists()) {
             const data = mainSnap.data();
@@ -842,7 +1065,7 @@ async function performCompactionTransaction(params: {
             mainRef,
             uid,
             storagePath,
-            candidate,
+            candidateBytes,
             stateVectorB64,
             deleteSetUpdate,
             deleteSetStoragePath,
@@ -885,6 +1108,9 @@ async function deleteStaleEpochDocs(
     });
 }
 
+/** Longest a deleted pointer's blob waits for this client's next cycle. */
+const MAX_RECLAIM_DEFERRAL_MS = 2 * 60_000;
+
 /**
  * Reclaims the Storage blobs of the pointer documents a committed
  * transaction deleted (compaction here, squash in squash.ts). With its
@@ -909,33 +1135,74 @@ async function deleteStaleEpochDocs(
  * update on any failed download and report a false 'corrupted-document'.
  * Without a deferral list, or once the provider is destroyed (no next
  * cycle), they are deleted now (see deleteUpdateBlobs).
+ *
+ * The next cycle may be hours away, or never come: until then the merged
+ * payloads (over 1 MB each) stay in memory, and closing the tab orphans
+ * the blobs. After MAX_RECLAIM_DEFERRAL_MS they are deleted without it.
  */
 export async function reclaimUpdateBlobs(
     ctx: Pick<CompactionContext, 'storage' | 'isDestroyed' | 'deferredUpdateBlobs'>,
     blobs: UpdateBlobReclaim[]
 ): Promise<void> {
-    if (ctx.deferredUpdateBlobs && !ctx.isDestroyed()) {
-        ctx.deferredUpdateBlobs.push(...blobs);
+    const deferred = ctx.deferredUpdateBlobs;
+    if (deferred && !ctx.isDestroyed()) {
+        if (blobs.length === 0) return;
+        deferred.push(...blobs);
+        // Holds paths only: a cycle (or destroy) that takes the entries
+        // first frees their payloads with them.
+        const paths = new Set(blobs.map(blob => blob.path));
+        const timers = reclaimTimers.get(deferred) ?? new Set();
+        reclaimTimers.set(deferred, timers);
+        const timer = setTimeout(() => {
+            timers.delete(timer);
+            const due = deferred.filter(blob => paths.has(blob.path));
+            if (due.length === 0) return;
+            deferred.splice(0, deferred.length, ...deferred.filter(blob => !paths.has(blob.path)));
+            // One that an earlier deadline started may outlast this one
+            const earlier = overdueReclaims.get(deferred);
+            const reclaim: Promise<void> = deleteUpdateBlobs(ctx.storage, due).then(async (unreached) => {
+                // Storage was unreachable: the next cycle tries these again
+                if (!ctx.isDestroyed()) deferred.push(...unreached);
+                await earlier;
+                if (overdueReclaims.get(deferred) === reclaim) overdueReclaims.delete(deferred);
+            });
+            overdueReclaims.set(deferred, reclaim);
+        }, MAX_RECLAIM_DEFERRAL_MS);
+        timers.add(timer);
+        // Don't keep a Node.js process alive just for this timer
+        (timer as any).unref?.();
         return;
     }
     await deleteUpdateBlobs(ctx.storage, blobs);
 }
 
+/** The Storage blob of a pointer document compact() read. */
+interface UpdateBlobSource {
+    blobPath: string;
+    /** Whether this session wrote the pointer. */
+    ownWrite: boolean;
+}
+
 /**
  * The blobs of the pointer documents among `deletedRefs` (from compact's
  * updateBlobs), with the payload of each one among `merged`.
+ *
+ * Except for this session's own pointers: compact() only takes documents
+ * without pending writes, so their write has been acknowledged here and is
+ * never re-sent. Keeping the payload (1 MB or more, until the next cycle
+ * or destroy()) and re-reading the pointer would guard against nothing.
  */
 function blobsOf(
-    updateBlobs: Map<string, string>,
+    updateBlobs: Map<string, UpdateBlobSource>,
     deletedRefs: DocumentReference[],
     merged: { ref: DocumentReference; data: Uint8Array }[]
 ): UpdateBlobReclaim[] {
     const payloads = new Map(merged.map(u => [u.ref.path, u.data]));
     return deletedRefs.flatMap((docRef): UpdateBlobReclaim[] => {
-        const blobPath = updateBlobs.get(docRef.path);
-        if (blobPath === undefined) return [];
-        const payload = payloads.get(docRef.path);
-        return [payload === undefined ? { path: blobPath } : { path: blobPath, pointer: docRef, payload }];
+        const blob = updateBlobs.get(docRef.path);
+        if (blob === undefined) return [];
+        const payload = blob.ownWrite ? undefined : payloads.get(docRef.path);
+        return [payload === undefined ? { path: blob.blobPath } : { path: blob.blobPath, pointer: docRef, payload }];
     });
 }
 
@@ -993,7 +1260,7 @@ function compactToSnapshot(params: {
     mainRef: DocumentReference;
     uid: string;
     storagePath: string;
-    candidate: Uint8Array;
+    candidateBytes: number;
     stateVectorB64: string;
     deleteSetUpdate: Uint8Array | null;
     deleteSetStoragePath: string | null;
@@ -1002,9 +1269,9 @@ function compactToSnapshot(params: {
     updatesToProcess: { ref: DocumentReference }[];
     historyToMerge: { ref: DocumentReference }[];
 }): CompactionResult {
-    const { transaction, mainRef, uid, storagePath, candidate, stateVectorB64, deleteSetUpdate, deleteSetStoragePath, foldTail, currentVersion, updatesToProcess, historyToMerge } = params;
+    const { transaction, mainRef, uid, storagePath, candidateBytes, stateVectorB64, deleteSetUpdate, deleteSetStoragePath, foldTail, currentVersion, updatesToProcess, historyToMerge } = params;
 
-    console.log(`Compacted to Snapshot (Size: ${candidate.byteLength})`);
+    console.log(`Compacted to Snapshot (Size: ${candidateBytes})`);
 
     transaction.set(mainRef, {
         snapshotStoragePath: storagePath,

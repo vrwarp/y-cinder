@@ -49,11 +49,8 @@ describe('FireProvider Destroy Flush (Emulator)', () => {
         // Verify not yet saved (best effort check, immediate might be too fast so we just proceed to destroy)
         // Actually, we can check internal state if we wanted, but blackbox is better.
 
-        // Destroy immediately
-        provider.destroy();
-
-        // Wait a bit for the async write triggered by destroy to land
-        await new Promise(r => setTimeout(r, 500));
+        // Destroy immediately; the promise settles once the flush has landed
+        await provider.destroy();
 
         // Verify data exists in Firestore
         const updatesQ = query(collection(db, path, 'updates'), orderBy('createdAt', 'asc'));

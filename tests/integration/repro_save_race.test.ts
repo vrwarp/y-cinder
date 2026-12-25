@@ -38,7 +38,7 @@ vi.mock('@firebase/firestore', async (importOriginal: () => Promise<any>) => {
 import { FireProvider } from '../../src/provider';
 import * as Y from 'yjs';
 import { setupEmulator, clearFirestore } from '../utils/emulator';
-import { waitForConditionEquals } from '../utils/wait';
+import { waitForConditionEquals, waitForConditionTruthy } from '../utils/wait';
 import { getStableDate } from '../unit/prng';
 
 describe('Issue 1: saveToFirestore Race Condition', () => {
@@ -77,7 +77,7 @@ describe('Issue 1: saveToFirestore Race Condition', () => {
         });
 
         // Wait for initial sync
-        await new Promise(r => setTimeout(r, 1000));
+        await waitForConditionTruthy(() => provider1.synced && provider2.synced, { timeout: 30000 });
 
         // Set up failure for next write
         mockControls.shouldFailOnce = true;
@@ -86,16 +86,13 @@ describe('Issue 1: saveToFirestore Race Condition', () => {
         doc1.getText('content').insert(0, 'First');
 
         // Wait a bit for the failure to occur and recovery to start
-        await new Promise(r => setTimeout(r, 100));
+        await waitForConditionTruthy(() => !mockControls.shouldFailOnce, { timeout: 10000, interval: 5 });
 
         // Make second update while recovery is happening
         doc1.getText('content').insert(5, 'Second');
 
         // Make third update rapidly
         doc1.getText('content').insert(11, 'Third');
-
-        // Wait for all writes to complete
-        await new Promise(r => setTimeout(r, 500));
 
         // Verify both updates eventually sync to doc2
         try {
@@ -119,8 +116,8 @@ describe('Issue 1: saveToFirestore Race Condition', () => {
         // Bug: doc2 might not have all updates if some were lost
         expect(doc2Text).toBe('FirstSecondThird');
 
-        provider1.destroy();
-        provider2.destroy();
+        await provider1.destroy();
+        await provider2.destroy();
     });
 
     it('should handle rapid updates during error recovery window', async () => {
@@ -142,7 +139,7 @@ describe('Issue 1: saveToFirestore Race Condition', () => {
             maxWaitTime: 20
         });
 
-        await new Promise(r => setTimeout(r, 1000));
+        await waitForConditionTruthy(() => provider1.synced && provider2.synced, { timeout: 30000 });
 
         mockControls.shouldFailOnce = true;
 
@@ -151,8 +148,6 @@ describe('Issue 1: saveToFirestore Race Condition', () => {
             doc1.getText('content').insert(i, String(i));
             await new Promise(r => setTimeout(r, 10)); // Small delay between updates
         }
-
-        await new Promise(r => setTimeout(r, 1000));
 
         try {
             await waitForConditionEquals(
@@ -172,7 +167,7 @@ describe('Issue 1: saveToFirestore Race Condition', () => {
 
         expect(actual).toBe(expected);
 
-        provider1.destroy();
-        provider2.destroy();
+        await provider1.destroy();
+        await provider2.destroy();
     });
 });

@@ -76,7 +76,7 @@ describe('Initial sync failure handling', () => {
         expect(provider.synced).toBe(false);
 
         // Let the first attempt fail, then restore the network
-        await new Promise(r => setTimeout(r, 500));
+        await waitForConditionTruthy(() => mockControls.getDocsCalls > 0, { timeout: 10000, interval: 5 });
         const callsWhileFailing = mockControls.getDocsCalls;
         expect(callsWhileFailing).toBeGreaterThan(0);
         mockControls.failGetDocs = false;

@@ -560,9 +560,9 @@ fresh and returning clients always apply.
 and replaces its trailing delete-set with the ranges that no range of the
 server blobs' merged delete-set contains (fingerprint, segments and update
 documents read in this sync; never the snapshot content). The delete-set
-is read from the diff itself and must re-encode to the diff's exact
-trailing bytes: on a mismatch or any error the full diff is pushed as
-before. The deletions-only push is trimmed the same way. Measured in
+is read from the diff itself: a walk over the structs finds where it
+starts, and it must end the diff. Otherwise, or on any error, the full
+diff is pushed as before. The deletions-only push is trimmed the same way. Measured in
 `benchmarks/reconnect-push.bench.ts` (one offline insert, versicle
 workload, medians of 5 interleaved runs):
 
@@ -740,7 +740,8 @@ the doc typically holds 87–99% of the snapshot.
 
 Both paths now apply `Y.diffUpdate(snapshot, localStateVector)` instead
 (`diffSnapshotForLocal`), computed in the merge worker (5 s worker
-timeout, main-thread fallback). The diff carries exactly the missing
+timeout, main-thread fallback) or, for snapshots under 64 KB, directly on
+the main thread. The diff carries exactly the missing
 structs plus the FULL delete set, so the end state is identical, and the
 snapshot's metadata is untouched: coverage and redundancy checks still
 treat it as `[0, stateVector)`. It is gated on the share of the snapshot
@@ -784,8 +785,9 @@ a new name on every retry, orphaning one full copy per attempt.
 
 Each compaction / squash transaction now reports the documents its
 committed attempt deleted, and the client's next compaction cycle
-deletes their blobs, or its `destroy()` when no cycle follows (best
-effort, like snapshot GC: one Storage delete per blob). Not right after
+deletes their blobs, or its `destroy()` when no cycle follows, and after
+two minutes at the latest (best effort, like snapshot GC: one Storage
+delete per blob). Not right after
 the commit: a peer whose update listener got the pointer just before it
 can still be downloading the blob, and clients on earlier releases
 quarantine an update on any failed download and report a false
@@ -811,7 +813,10 @@ document read per reclaimed blob). Whichever of the two runs second sees
 the other's step and uploads the blob again. Because that delete waits
 for the next cycle, a re-send can land anywhere in between, so the
 deferred entry keeps the payload it merged (in memory, only for
-storage-backed updates) until the re-read is done. Squash needs no check: a
+storage-backed updates) until the re-read is done. Neither applies to a
+pointer the compacting session wrote itself: compaction only takes
+documents without pending writes, so that write is acknowledged and never
+re-sent. Squash needs no check: a
 pointer re-created after it carries the old epoch and is deleted unread.
 Pinned by `tests/integration/lost_ack_large_update_pointer.test.ts`.
 
@@ -1134,3 +1139,48 @@ sync applies anything); without it, that happened whenever the load won
 the race. Initial sync captures the buffer only after the wait, so a
 successful sync retires that update with the rest of the buffer (previous
 section) instead of uploading the document again.
+
+## Further reductions on the same paths
+
+Later changes to the code described above. None changes a stored format,
+an event payload's fields or the order of initial sync's reads.
+
+**Main thread.** Clock ends, delete-sets and coverage checks are read from
+the encoded bytes or the struct store without building structs or encoding
+the state vector. The save buffer is merged in groups of 128, also while no
+save can take it, and remote transactions are no longer re-encoded for the
+provider's `'update'` listener.
+
+**Memory and lifetime.** The merge worker stops after 60 s without a
+request, and a worker whose timed-out request reruns locally is stopped.
+Saves, folds, squash and compaction retries release their inputs before
+waiting on the network. A destroyed provider is no longer held by a pending
+clock probe or unacknowledged save, and an epoch-fenced one stops buffering
+edits. `destroy()` also waits for blob reclaim and for the final flush of
+removed subdocuments, within its existing deadline, and cancels the
+two-minute reclaim timers, which used to hold the provider.
+
+**Network and Storage.** Storage-backed updates download in parallel, at
+most 6 at a time in initial sync and compaction and 4 in the update
+listener. Download retries in the listeners back off up to one minute. The
+history listener resumes after the last segment read. A fold that does not
+commit, or a squash whose commit is refused, deletes what it uploaded, and
+one whose commit response was lost recognizes its own commit. Update-blob
+reclaim works on 8 blobs at a time, keeps entries for a later cycle when
+Storage is unreachable, and after a squash keeps only their paths.
+
+**Large updates a client already holds.** The pointer of a storage-backed
+update now also carries `structRuns` (flat `[client, from, to, ...]` clock
+ranges) and `deleteSet` (its delete-set as a structs-empty update). Until a
+compaction took the pointer, every initial sync of every client downloaded
+the blob again. A client whose doc holds those ranges now applies the
+delete-set and only checks that the blob exists; if it is gone, it proves
+no coverage and the content is pushed again, as before. Both fields are
+omitted above 200 ranges or 64 KB of delete-set, and pointers of earlier
+releases lack them: those are downloaded as before. Earlier releases ignore
+the fields.
+
+**Contention at the hard cap.** A client whose compaction found the lock
+taken, or nothing left to do, pauses its automatic trigger for 3 to 6
+seconds, also at `REALTIME_LIMIT`. The client that does compact keeps
+triggering on every delivery until the backlog is drained.

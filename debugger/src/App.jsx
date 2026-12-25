@@ -104,10 +104,14 @@ function App() {
           setUser(u);
         });
 
-        return () => unsubscribe();
+        return () => {
+          unsubscribe();
+          deleteApp(app).catch(console.error);
+        };
       } else {
         setAuthInstance(null);
         setUser(null);
+        return () => { deleteApp(app).catch(console.error); };
       }
     } catch (err) {
       console.error("Firebase init error:", err);

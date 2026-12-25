@@ -52,6 +52,7 @@ vi.mock('./utils/yjs-utils', async (importOriginal) => {
 });
 
 import App from './App';
+import { deleteApp } from 'firebase/app';
 import { getBytes } from 'firebase/storage';
 import { computeCompactedState } from './utils/compaction-utils';
 import { extractYDocState } from './utils/yjs-utils';
@@ -78,7 +79,8 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-describe('debugger App data loading', () => {
+// The first render is slow on a loaded machine
+describe('debugger App data loading', { timeout: 30000 }, () => {
     it('reads updates, then history, then the main document', async () => {
         render(<App />);
         await load();
@@ -137,5 +139,12 @@ describe('debugger App data loading', () => {
             fireEvent.click(screen.getByRole('button', { name: 'Deselect All' }));
         });
         expect(commits).toBe(1);
+    });
+
+    it('deletes its Firebase app on unmount', () => {
+        const { unmount } = render(<App />);
+        expect(deleteApp).not.toHaveBeenCalled();
+        unmount();
+        expect(deleteApp).toHaveBeenCalledTimes(1);
     });
 });

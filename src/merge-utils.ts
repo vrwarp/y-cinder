@@ -47,6 +47,8 @@ let mergeWorker: Worker | null = null;
 let workerUrl: string | null = null;
 let workerInitialized = false;
 let workerSupported = true; // Assume supported until proven otherwise
+// Shuts the worker down after WORKER_IDLE_MS without a request
+let idleTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Pending merge requests
 const pendingRequests = new Map<string, {
@@ -71,6 +73,15 @@ const MERGE_TIMEOUT_MS = 30_000;
 const DIFF_TIMEOUT_MS = 5_000;
 
 /**
+ * How long the worker may sit without a request before it is shut down.
+ * A page compacts every few minutes at most, and an idle worker keeps its
+ * thread, its own copy of Yjs and the heap its largest merge grew to. The
+ * next request starts a fresh one. Long enough that the requests of one
+ * compaction (merge, gzip, tail merge, with uploads in between) share one.
+ */
+const WORKER_IDLE_MS = 60_000;
+
+/**
  * Generate a unique request ID.
  */
 function generateRequestId(): string {
@@ -89,6 +100,37 @@ function revokeWorkerUrl(): void {
     } catch {
         // Nothing to release if the environment cannot revoke it
     }
+}
+
+/** Stops the worker and releases what it holds; initWorker starts a new one. */
+function stopWorker(): void {
+    if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+    }
+    if (mergeWorker) {
+        // An event it already queued must not be taken for its successor's
+        mergeWorker.onmessage = null;
+        mergeWorker.onerror = null;
+        mergeWorker.terminate();
+        mergeWorker = null;
+    }
+    revokeWorkerUrl();
+    workerInitialized = false;
+}
+
+/** Restarts the idle countdown; it only runs while no request is pending. */
+function scheduleIdleStop(): void {
+    if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+    }
+    if (mergeWorker === null || pendingRequests.size > 0) {
+        return;
+    }
+    idleTimer = setTimeout(stopWorker, WORKER_IDLE_MS);
+    // Don't keep Node.js processes alive just for this timer
+    (idleTimer as any).unref?.();
 }
 
 /**
@@ -132,6 +174,7 @@ function initWorker(): boolean {
 
             pendingRequests.delete(id);
             clearTimeout(pending.timer);
+            scheduleIdleStop();
 
             if (error) {
                 pending.reject(new Error(error));
@@ -155,12 +198,12 @@ function initWorker(): boolean {
             pendingRequests.clear();
 
             // Disable worker and fall back to main thread
+            stopWorker();
+            workerInitialized = true;
             workerSupported = false;
-            mergeWorker?.terminate();
-            mergeWorker = null;
-            revokeWorkerUrl();
         };
 
+        scheduleIdleStop();
         return true;
     } catch (err) {
         console.debug('Failed to create merge worker, using main thread:', err);
@@ -324,6 +367,7 @@ function postToWorker(
         const timer = setTimeout(() => {
             if (pendingRequests.has(id)) {
                 pendingRequests.delete(id);
+                scheduleIdleStop();
                 console.warn('Worker merge timed out, falling back to main thread');
                 try {
                     resolve(fallback());
@@ -336,6 +380,7 @@ function postToWorker(
         (timer as any).unref?.();
 
         pendingRequests.set(id, { resolve, reject, timer });
+        scheduleIdleStop();
 
         try {
             // Send updates to worker
@@ -344,6 +389,7 @@ function postToWorker(
         } catch (err) {
             pendingRequests.delete(id);
             clearTimeout(timer);
+            scheduleIdleStop();
             reject(err instanceof Error ? err : new Error(String(err)));
         }
     });
@@ -364,16 +410,11 @@ export function isWorkerMergeAvailable(): boolean {
  * Call this when you're done with merging.
  */
 export function terminateMergeWorker(): void {
-    if (mergeWorker) {
-        mergeWorker.terminate();
-        mergeWorker = null;
-    }
-    revokeWorkerUrl();
+    stopWorker();
     pendingRequests.forEach((pending) => {
         clearTimeout(pending.timer);
         pending.reject(new Error('Merge worker terminated'));
     });
     pendingRequests.clear();
-    workerInitialized = false;
     workerSupported = true; // Reset for potential restart
 }

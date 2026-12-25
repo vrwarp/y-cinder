@@ -154,9 +154,10 @@ export function mergeUpdatesWithMeta(updates: Uint8Array[], options?: MergeOptio
  *   data, so null is returned.
  * - If applying fails for any reason, null is returned and the caller's
  *   plain merge decides what to do with the input.
- * - The rebuilt update is only preferred when it is not larger than its
- *   inputs or their plain merge (re-encoding a churn-free document can
- *   add slight overhead).
+ * - The rebuilt update is only preferred when it is not larger than their
+ *   plain merge (re-encoding a document splits every run that was typed
+ *   into). The parts add up to that size but for a few header bytes, so
+ *   the merge itself only runs when the rebuilt update exceeds them.
  *
  * @param updates - Array of update blobs to merge
  * @param derive - Computes the return value from the rebuilt doc (destroyed
@@ -178,7 +179,7 @@ function rebuildWithGc<T>(updates: Uint8Array[], derive: (doc: Y.Doc, result: Ui
         }
 
         let result = Y.encodeStateAsUpdate(doc);
-        if (result.byteLength > updates.reduce((sum, update) => sum + update.byteLength, 0)) {
+        if (result.byteLength > parts.reduce((sum, part) => sum + part.byteLength, 0)) {
             const merged = Y.mergeUpdates(updates);
             if (merged.byteLength < result.byteLength) {
                 result = merged;

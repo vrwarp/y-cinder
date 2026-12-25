@@ -167,7 +167,6 @@ function App() {
         }));
       }
 
-      setUpdates(updatesList);
       // Validate each update
       updatesList.forEach(u => {
         if (!newCorrupted.has(u.id)) {
@@ -175,13 +174,9 @@ function App() {
           if (err) newCorrupted.set(u.id, err);
         }
       });
-      // Select only non-corrupted updates by default
-      setSelectedUpdateIds(new Set(updatesList.filter(u => !newCorrupted.has(u.id)).map(u => u.id)));
-
       const historyRef = collection(db, `${docPath}/history`);
       const historySnap = await getDocs(historyRef);
       const historyList = historySnap.docs.map(d => ({ id: d.id, ...d.data() }));
-      setHistory(historyList);
       // Validate each history segment
       historyList.forEach(h => {
         const err = validateBlob(h.segment);
@@ -190,8 +185,8 @@ function App() {
 
       const docRef = doc(db, docPath);
       const docSnap = await getDoc(docRef);
-      if (docSnap.exists()) {
-        const data = docSnap.data();
+      const data = docSnap.exists() ? docSnap.data() : null;
+      if (data) {
 
         // Fetch from Cloud Storage if configured
         if (data.snapshotStoragePath && storage) {
@@ -205,16 +200,20 @@ function App() {
           }
         }
 
-        setBaseDoc(data);
         // Validate base snapshot
         if (data.content) {
           const err = validateBlob(data.content);
           if (err) newCorrupted.set('__base__', err);
         }
-      } else {
-        setBaseDoc(null);
       }
 
+      // Publish everything at once: state set between reads renders (and
+      // merges) a mix of this document and the previously loaded one
+      setBaseDoc(data);
+      setUpdates(updatesList);
+      // Select only non-corrupted updates by default
+      setSelectedUpdateIds(new Set(updatesList.filter(u => !newCorrupted.has(u.id)).map(u => u.id)));
+      setHistory(historyList);
       setCorruptedIds(newCorrupted);
     } catch (e) {
       console.error(e);

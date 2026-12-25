@@ -22,10 +22,12 @@ vi.mock('firebase/firestore', () => ({
     collection: (_db: any, path: string) => path,
     getDoc: vi.fn(async (path: string) => {
         h.reads.push(path);
+        await new Promise(r => setTimeout(r, 20));
         return { exists: () => h.main !== null, data: () => ({ ...h.main }) };
     }),
     getDocs: vi.fn(async (path: string) => {
         h.reads.push(path);
+        await new Promise(r => setTimeout(r, 20));
         const docs = h.collections[path] || [];
         return { docs: docs.map(d => ({ id: d.id, data: () => ({ ...d.data }) })) };
     }),
@@ -50,6 +52,7 @@ vi.mock('./utils/yjs-utils', async (importOriginal) => {
 });
 
 import App from './App';
+import { extractYDocState } from './utils/yjs-utils';
 
 const update = (key: string) => {
     const d = new Y.Doc();
@@ -79,5 +82,12 @@ describe('debugger App data loading', () => {
         await load();
         await waitFor(() => expect(h.reads).toHaveLength(3));
         expect(h.reads).toEqual(['test/doc1/updates', 'test/doc1/history', 'test/doc1']);
+    });
+
+    it('merges the combined document once per load', async () => {
+        render(<App />);
+        await load();
+        await screen.findByText('ID: u1');
+        expect(extractYDocState).toHaveBeenCalledTimes(1);
     });
 });

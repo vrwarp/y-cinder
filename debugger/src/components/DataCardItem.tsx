@@ -6,7 +6,12 @@ import { PendingStructsBanner } from './PendingStructsBanner';
 /** Structs shown initially, and added per "Load Next" click. */
 const STRUCT_PAGE_SIZE = 250;
 
-export const DataCardItem = ({ data, renderData, theme, preStyle }: any) => {
+const shallowEqual = (a: any, b: any) =>
+    a === b || (!!a && !!b
+        && Object.keys(a).length === Object.keys(b).length
+        && Object.keys(a).every(key => a[key] === b[key]));
+
+const DataCardItemView = ({ data, renderData, theme, preStyle }: any) => {
     const [showRaw, setShowRaw] = useState(false);
     const [structLimit, setStructLimit] = useState(STRUCT_PAGE_SIZE);
 
@@ -161,3 +166,12 @@ export const DataCardItem = ({ data, renderData, theme, preStyle }: any) => {
         </div>
     );
 };
+
+// The app rebuilds `theme` and `preStyle` on every render, so compare them by
+// value: otherwise each keystroke re-decodes the blob of every card. `data` is
+// compared by identity, as a reload produces new objects.
+export const DataCardItem = React.memo(DataCardItemView, (prev: any, next: any) =>
+    prev.data === next.data
+    && prev.renderData === next.renderData
+    && shallowEqual(prev.theme, next.theme)
+    && shallowEqual(prev.preStyle, next.preStyle));

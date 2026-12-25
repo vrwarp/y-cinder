@@ -7,6 +7,8 @@
  * the order of the calls is observable without an emulator.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import * as Y from 'yjs';
 
 const fake = vi.hoisted(() => ({
@@ -21,6 +23,8 @@ const fake = vi.hoisted(() => ({
     /** Called in place of applying a transaction's writes. */
     onCommit: null as null | ((apply: () => void, writes: string[]) => unknown),
     onQuery: null as null | ((path: string) => unknown),
+    /** The buffers getBytes returned, by blob path. */
+    downloaded: new Map<string, WeakRef<ArrayBuffer>>(),
 }));
 
 vi.mock('@firebase/firestore', async (importOriginal) => {
@@ -99,7 +103,9 @@ vi.mock('@firebase/storage', async (importOriginal) => {
             const blob = fake.blobs.get(fullPath);
             if (!blob) throw notFound(fullPath);
             fake.log.push(`downloaded:${fullPath}`);
-            return blob.slice().buffer;
+            const buffer = blob.slice().buffer;
+            fake.downloaded.set(fullPath, new WeakRef(buffer));
+            return buffer;
         },
         deleteObject: async ({ fullPath }: { fullPath: string }) => {
             fake.log.push(`remove:${fullPath}`);
@@ -163,6 +169,7 @@ beforeEach(() => {
     fake.docs.clear();
     fake.blobs.clear();
     fake.log.length = 0;
+    fake.downloaded.clear();
     fake.onStorage = fake.onCommit = fake.onQuery = null;
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'debug').mockImplementation(() => {});
@@ -344,5 +351,36 @@ describe('downloads of storage-backed updates', () => {
 
         expect(result.success).toBe(false);
         expect(downloads().length).toBeLessThan(20);
+    });
+});
+
+describe('memory held by a fold', () => {
+    setFlagsFromString('--expose-gc');
+    const collectGarbage = runInNewContext('gc') as () => void;
+    const alive = (blobPath: string) => fake.downloaded.get(blobPath)!.deref() !== undefined;
+
+    it('does not include the replaced snapshot while the new one uploads', async () => {
+        const w = writer();
+        await foldTwice(w);
+        const base = fake.docs.get(PATH)!.snapshotStoragePath;
+        const offloaded = addOffloaded(w.edit());
+        const held: Record<string, boolean> = {};
+        fake.onStorage = async (op, path) => {
+            if (op !== 'upload' || !path.includes('/snapshot_v')) return;
+            await new Promise(resolve => setTimeout(resolve, 10));
+            collectGarbage();
+            held.base = alive(base);
+            held.offloaded = alive(offloaded);
+        };
+        const deferredUpdateBlobs: CompactionContext['deferredUpdateBlobs'] = [];
+
+        const result = await compact(context({ maxDeleteSetFieldBytes: 0, deferredUpdateBlobs }));
+
+        expect(result).toMatchObject({ success: true, type: 'snapshot', updatesCompacted: 2 });
+        expect(held).toEqual({ base: false, offloaded: true });
+        // The payload a re-sent pointer may need back is still kept.
+        expect(deferredUpdateBlobs).toEqual([
+            { path: offloaded, pointer: expect.anything(), payload: fake.blobs.get(offloaded) },
+        ]);
     });
 });

@@ -541,9 +541,9 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
         let baseSnapshot: Uint8Array | null = null;
         if (baseStoragePath) {
             try {
-                const storageRef = ref(storage, baseStoragePath);
-                const buffer = await getBytes(storageRef);
-                baseSnapshot = new Uint8Array(buffer);
+                // Not named: a const of this block would stay in the frame,
+                // and keep the blob alive, until the cycle ends.
+                baseSnapshot = new Uint8Array(await getBytes(ref(storage, baseStoragePath)));
             } catch (e) {
                 console.error("Compaction failed to download base snapshot from storage", e);
                 // Cannot safely compact without base state
@@ -573,6 +573,9 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
         // gap, or the client holding the missing range never pushes it.
         const tailSources = [...historyToMerge.map(h => h.val), ...updatesToFold.map(u => u.data)];
         const allContent = [...(baseSnapshot ? [baseSnapshot] : []), ...tailSources];
+        const mergedUpdateRefs = updatesToFold.map(u => u.ref);
+        const mergedHistoryRefs = historyToMerge.map(h => h.ref);
+        const publishTail = baseSnapshot !== null && mainState.baseStateVector !== null;
         let candidate: Uint8Array;
         let stateVectorB64: string;
         let deleteSetUpdate: Uint8Array | null = null;
@@ -608,6 +611,18 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
             );
         }
 
+        // The merged inputs are another O(document) copy, and the uploads
+        // below can take minutes on a slow link. Only the tail still needs
+        // its sources, and the blob reclaim the storage-backed payloads.
+        const reclaimable = updatesToProcess.filter(u => updateBlobs.has(u.ref.path));
+        baseSnapshot = null;
+        for (const inputs of [allContent, updateResults, updatesToProcess, updatesToFold, historyToMerge]) {
+            inputs.length = 0;
+        }
+        if (!publishTail) {
+            tailSources.length = 0;
+        }
+
         const nextVersion = nextSnapshotVersion(currentVersion);
         const attemptId = generateSessionId();
         const storagePath = foldSnapshotPath(path, nextVersion, attemptId);
@@ -637,7 +652,7 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
         // A client that held the replaced snapshot lacks only what this
         // fold merges on top of it. Publish that tail beside the snapshot
         // so such a client can catch up without downloading the snapshot.
-        const tailUpload = baseSnapshot && mainState.baseStateVector
+        const tailUpload = publishTail && mainState.baseStateVector
             ? publishFoldTail({
                 storage,
                 storagePath: foldTailPath(path, nextVersion, attemptId),
@@ -651,6 +666,7 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
 
         await Promise.allSettled([snapshotUpload, deleteSetUpload, tailUpload]);
         const foldTail = await tailUpload;
+        tailSources.length = 0;
         if (foldTail) {
             uncommittedBlobs.push(foldTail.storagePath);
         }
@@ -663,8 +679,8 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
             db,
             path,
             uid,
-            verifiedUpdateRefs: updatesToFold.map(u => u.ref),
-            verifiedHistoryRefs: historyToMerge.map(h => h.ref),
+            verifiedUpdateRefs: mergedUpdateRefs,
+            verifiedHistoryRefs: mergedHistoryRefs,
             staleRefs,
             storagePath,
             candidate,
@@ -675,7 +691,7 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
             expectedVersion: currentVersion,
         });
         uncommittedBlobs = [];
-        await reclaimUpdateBlobs(ctx, blobsOf(updateBlobs, deletedRefs, updatesToProcess));
+        await reclaimUpdateBlobs(ctx, blobsOf(updateBlobs, deletedRefs, reclaimable));
 
         // Garbage Collect Old Storage Snapshot (and its delete-set and tail blobs,
         // plus any an older client's fold replaced without deleting them).

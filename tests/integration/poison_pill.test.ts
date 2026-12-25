@@ -139,7 +139,7 @@ describe('Data Integrity: Poison Pill Resilience', () => {
         });
 
         // Wait for initial sync to complete
-        await new Promise(r => setTimeout(r, 2000));
+        await waitForConditionTruthy(() => provider.synced, { timeout: 10000 });
 
         // 2. THEN seed a corrupted update — this arrives via the real-time listener
         const garbage = new Uint8Array([255, 254, 253, 252, 251, 250, 249, 248]);
@@ -177,8 +177,8 @@ describe('Data Integrity: Poison Pill Resilience', () => {
         const testDoc = new Y.Doc();
         const provider = createProvider(testDoc, path);
 
-        // Wait briefly for sync to process the corrupted update
-        await new Promise(r => setTimeout(r, 2000));
+        // Wait for sync to process the corrupted update
+        await waitForConditionTruthy(() => provider.synced, { timeout: 10000 });
 
         // 3. Now seed a valid update — should still be applied
         const validDoc = new Y.Doc();

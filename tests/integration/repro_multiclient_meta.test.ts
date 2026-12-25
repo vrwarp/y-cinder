@@ -121,7 +121,7 @@ describe('Issue 3: Multi-Client Metadata Handling', () => {
             maxWaitTime: 50
         });
 
-        await new Promise(r => setTimeout(r, 500));
+        await waitForConditionTruthy(() => providerA.synced, { timeout: 30000 });
 
         docA.getText('shared').insert(0, 'A');
 
@@ -135,7 +135,7 @@ describe('Issue 3: Multi-Client Metadata Handling', () => {
             maxWaitTime: 50
         });
 
-        await new Promise(r => setTimeout(r, 1000));
+        await waitForConditionTruthy(() => providerB.synced, { timeout: 30000 });
 
         docB.getText('shared').insert(1, 'B');
 
@@ -166,8 +166,8 @@ describe('Issue 3: Multi-Client Metadata Handling', () => {
         expect(finalText).toContain('A');
         expect(finalText).toContain('B');
 
-        providerA.destroy();
-        providerB.destroy();
-        providerC.destroy();
+        await providerA.destroy();
+        await providerB.destroy();
+        await providerC.destroy();
     });
 });

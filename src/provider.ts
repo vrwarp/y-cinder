@@ -162,7 +162,17 @@ export class FireProvider extends ObservableV2<any> {
   private _unsubscribers: Unsubscribe[] = [];
   // P1.9 FIX: Store history listener separately to pause during compaction
   private _unsubscribeHistory: Unsubscribe | null = null;
+  /**
+   * The newest history segment this provider received: the last one
+   * initial sync read, then the last one its history listener delivered.
+   * The listener resumes after it, so a compaction does not re-read (and
+   * re-bill) every segment written since initial sync. Segments are
+   * created only under the compaction lock, so their server start times
+   * follow commit order: none can appear behind this one later.
+   */
   private _lastHistoryDoc: QueryDocumentSnapshot | null = null;
+  /** The context the current listeners were attached with (set once synced) */
+  private _listenerCtx: SyncContext | null = null;
 
   private _isDestroyed = false;
   /** Whether initial sync has completed and listeners are attached */
@@ -494,33 +504,10 @@ export class FireProvider extends ObservableV2<any> {
       // succeeds, and after 'sync-failure' none runs again, so nothing
       // would ever replace or detach a lone history listener.
       if (!this._isDestroyed && !this._epochFenced && this._synced && !this._unsubscribeHistory) {
-        // Use SyncContext to recreate listener
-        // We need to re-construct SyncContext or store it.
-        // Re-constructing is cheap.
-        const syncCtx: SyncContext = {
-          db: this.db,
-          path: this.path,
-          doc: this.doc,
-          uid: this.uid,
-          maxUpdatesThreshold: this.maxUpdatesThreshold,
-          onCompactionNeeded: () => this._compactOnTrigger(),
-          getCompactionBackoffUntil: () => this._compactionBackoffUntil,
-          onCompactionProgress: () => this._endCompactionBackoff(),
-          isDestroyed: () => this._isDestroyed,
-          onListenerError: (error) => this._handleListenerError(error),
-          storage: this.storage,
-          corruptedDocIds: this._corruptedDocIds,
-          onCorruptedDocument: (docId, error) => {
-            this.emit('corrupted-document', [{ docId, error }]);
-          },
-          getEpoch: () => this._epoch,
-          onEpochChanged: (serverEpoch) => this._handleEpochChanged(serverEpoch),
-        };
-
         // We resume listening from the last known checkpoint.
         // If compaction created new segments, they will be picked up now.
         // If we are the ones who created them, we will assume them redundant (correct).
-        this._unsubscribeHistory = createHistoryListener(syncCtx, this._lastHistoryDoc);
+        this._unsubscribeHistory = createHistoryListener(this._listenerCtx!, this._lastHistoryDoc);
       }
     }
   }
@@ -935,6 +922,7 @@ export class FireProvider extends ObservableV2<any> {
       onLocalStateCaptured: () => {
         captured = { buffer: this._pendingUpdates, count: this._pendingUpdates.length };
       },
+      onHistoryDelivered: (newest) => { this._lastHistoryDoc = newest; },
       localReady: this._localReady,
     };
 
@@ -999,6 +987,7 @@ export class FireProvider extends ObservableV2<any> {
       this._unsubscribers.push(createSnapshotListener(syncCtx, result.snapshotVersion));
 
       // Store history listener separately so it can be paused during compaction
+      this._listenerCtx = syncCtx;
       this._lastHistoryDoc = result.lastHistoryDoc;
       this._unsubscribeHistory = createHistoryListener(syncCtx, result.lastHistoryDoc);
 

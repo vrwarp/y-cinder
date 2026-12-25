@@ -181,6 +181,12 @@ export interface SyncContext {
      */
     onLocalStateCaptured?: () => void;
     /**
+     * Fired by the history listener after each server delivery, with the
+     * newest segment in it. Every segment up to that one has been
+     * delivered, so a listener attached later can start after it.
+     */
+    onHistoryDelivered?: (newest: QueryDocumentSnapshot) => void;
+    /**
      * Resolves once local persistence has loaded into the doc (bounded by
      * the provider; never rejects — see FireProviderConfig.localReady).
      * Initial sync awaits it after its server reads, before anything
@@ -1239,11 +1245,16 @@ export function createHistoryListener(ctx: SyncContext, startAfterDoc: QueryDocu
         // createUpdateListener): several segments can land in a single
         // delivery, e.g. when the listener resumes after compaction.
         const batch: { docId: string; data: any }[] = [];
+        let newest: QueryDocumentSnapshot | undefined;
 
         snapshot.docChanges().forEach((change) => {
             if (change.type === 'added') {
                 const data = change.doc.data();
                 const docId = change.doc.id;
+
+                // Only a committed document can be a cursor (its start time
+                // is still pending otherwise)
+                if (!change.doc.metadata?.hasPendingWrites) newest = change.doc;
 
                 // Epoch fence (see createUpdateListener)
                 const docEpoch = typeof data?.epoch === 'number' ? data.epoch : 0;
@@ -1292,6 +1303,12 @@ export function createHistoryListener(ctx: SyncContext, startAfterDoc: QueryDocu
             } else {
                 ydoc.transact(applyBatch, FIREBASE_ORIGINS.HISTORY);
             }
+        }
+
+        // A delivery from the cache may still lack segments older than the
+        // ones it holds
+        if (newest && !isServedFromCache(snapshot)) {
+            ctx.onHistoryDelivered?.(newest);
         }
     }, (error) => {
         console.error("History listener failed", error);

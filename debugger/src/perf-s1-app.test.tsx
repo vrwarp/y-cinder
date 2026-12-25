@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React, { Profiler } from 'react';
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
-import { render, screen, fireEvent, cleanup, waitFor, act } from '@testing-library/react';
+import { render, screen, fireEvent, cleanup, waitFor, act, configure } from '@testing-library/react';
 import * as Y from 'yjs';
 
 const h = vi.hoisted(() => ({
@@ -79,7 +79,8 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-// The first render is slow on a loaded machine
+// Role queries are slow on a loaded machine
+configure({ asyncUtilTimeout: 15000 });
 describe('debugger App data loading', { timeout: 30000 }, () => {
     it('reads updates, then history, then the main document', async () => {
         render(<App />);

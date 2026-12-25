@@ -213,8 +213,8 @@ export function handleSubdocs(
  * @param subdoc - The subdocument to sync
  * @param ctx - Subdocument context
  * @param subProviders - Map of existing subdocument providers
- * @returns The created provider, or null if depth limit exceeded or the
- *   subdoc is destroyed
+ * @returns The created provider, or null if depth limit exceeded, the
+ *   subdoc is destroyed or its provider cannot be created
  * 
  * @example
  * ```typescript
@@ -264,23 +264,44 @@ export function startSubdocProvider(
         return null;
     }
 
-    // Create new provider with inherited configuration
-    const provider = ctx.createProvider({
-        firebaseApp: ctx.firebaseApp,
-        ydoc: subdoc,
-        path: subPath,
-        maxUpdatesThreshold: ctx.maxUpdatesThreshold,
-        maxWaitTime: ctx.maxWaitTime,
-        maxAggregationTime: ctx.maxAggregationTime,
-        gcCompaction: ctx.gcCompaction,
-        historyFoldThreshold: ctx.historyFoldThreshold,
-        depth: ctx.depth + 1,
-        lockTTL: ctx.lockTTL,
-        compactionLimit: ctx.compactionLimit,
-        persistence: ctx.persistence,
-        cachedClockOffset: ctx.cachedClockOffset,
-        subdocLoadingMode: ctx.subdocLoadingMode,
-    });
+    // Create new provider with inherited configuration.
+    //
+    // The constructor throws when the guid makes no valid path (a URL, an
+    // empty string). This runs inside Yjs's 'subdocs' event, where an
+    // exception would skip the other subdocs and leave the parent document
+    // with a transaction it never finishes cleaning up: Yjs then emits no
+    // 'update' again, so nothing is saved, and keeps every later
+    // transaction alive. One bad subdoc must not cost the parent its sync.
+    let provider: any;
+    try {
+        provider = ctx.createProvider({
+            firebaseApp: ctx.firebaseApp,
+            ydoc: subdoc,
+            path: subPath,
+            maxUpdatesThreshold: ctx.maxUpdatesThreshold,
+            maxWaitTime: ctx.maxWaitTime,
+            maxAggregationTime: ctx.maxAggregationTime,
+            gcCompaction: ctx.gcCompaction,
+            historyFoldThreshold: ctx.historyFoldThreshold,
+            depth: ctx.depth + 1,
+            lockTTL: ctx.lockTTL,
+            compactionLimit: ctx.compactionLimit,
+            persistence: ctx.persistence,
+            cachedClockOffset: ctx.cachedClockOffset,
+            subdocLoadingMode: ctx.subdocLoadingMode,
+        });
+    } catch (err) {
+        console.error(`Failed to start a provider for subdoc ${guid}:`, err);
+
+        ctx.onConnectionError?.({
+            code: 'subdoc-provider-failed',
+            message: err instanceof Error ? err.message : String(err),
+            path: subPath,
+            doc: subdoc,
+        });
+
+        return null;
+    }
 
     providerDocs.set(provider, subdoc);
     subProviders.set(guid, provider);

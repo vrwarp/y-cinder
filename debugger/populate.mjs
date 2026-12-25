@@ -1,5 +1,5 @@
 import { initializeApp } from 'firebase/app';
-import { getFirestore, doc, setDoc, addDoc, collection, connectFirestoreEmulator, Bytes } from 'firebase/firestore';
+import { getFirestore, doc, setDoc, connectFirestoreEmulator, Bytes } from 'firebase/firestore';
 
 const app = initializeApp({ projectId: 'demo-y-cinder' });
 const db = getFirestore(app);
@@ -16,15 +16,15 @@ async function populate() {
         size: 1024
     });
 
-    // Updates
-    await addDoc(collection(db, `${docPath}/updates`), {
+    // Updates. Fixed ids: every test run repopulates a reused emulator.
+    await setDoc(doc(db, `${docPath}/updates`, 'seed-update'), {
         update: Bytes.fromUint8Array(new Uint8Array([1, 2, 3, 4, 5])),
         createdAt: new Date(),
         createdBy: 'client-A'
     });
 
     // History
-    await addDoc(collection(db, `${docPath}/history`), {
+    await setDoc(doc(db, `${docPath}/history`, 'seed-history'), {
         update: Bytes.fromUint8Array(new Uint8Array([10, 20, 30])),
         createdAt: new Date(),
         createdBy: 'client-B',

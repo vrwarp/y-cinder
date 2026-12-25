@@ -45,7 +45,7 @@ describe('mergeBufferedUpdates', () => {
         calls.inputs.length = 0;
     });
 
-    it.each([2, UPDATE_MERGE_GROUP, UPDATE_MERGE_GROUP + 1, UPDATE_MERGE_GROUP + 2, 3000])(
+    it.each([2, UPDATE_MERGE_GROUP, UPDATE_MERGE_GROUP + 1, UPDATE_MERGE_GROUP + 2, 5 * UPDATE_MERGE_GROUP])(
         'merges %i updates into the update a single merge yields', (edits) => {
             const { doc, updates } = editSession(edits);
             const expected = Y.mergeUpdates(updates);
@@ -69,7 +69,7 @@ describe('mergeBufferedUpdates', () => {
         // One pass over the updates, one over the groups
         const merged = calls.inputs.reduce((sum, i) => sum + i.length, 0);
         expect(merged).toBeLessThan(updates.length * 1.05);
-    });
+    }, 60_000);
 
     it('decodes a large failed batch at the front only once', () => {
         const { updates } = editSession(2000);

@@ -51,4 +51,20 @@ describe('squashDocument round trips', () => {
         expect([...server.blobs.keys()]).toEqual([server.docs.get(MAIN)!.snapshotStoragePath]);
         expect(overlap(['snap-old', 'ds-old', 'tail-old', 'orphan'].map(p => `delete ${p}`))).toBe(true);
     });
+
+    it('reads updates, history and the main document in parallel', async () => {
+        expect(await squashDocument(squashContext(live))).toEqual({ success: true, epoch: 1 });
+
+        expect(overlap(['query updates', 'query history', 'get main'])).toBe(true);
+    });
+
+    it('verifies the lock and the main document in parallel before committing', async () => {
+        const upload = () => server.log.findIndex(entry => entry.startsWith('-upload '));
+
+        expect(await squashDocument(squashContext(live))).toEqual({ success: true, epoch: 1 });
+
+        // Only the commit transaction, not the one that acquired the lock
+        const afterUpload = server.log.slice(upload() + 1);
+        expect(afterUpload.slice(0, 2).sort()).toEqual(['+tx get main', '+tx get metadata/lock_compaction']);
+    });
 });

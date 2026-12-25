@@ -315,8 +315,7 @@ export async function squashDocument(ctx: SquashContext): Promise<SquashResult> 
 
         const result = await runTransaction(db, async (transaction) => {
             const lockRef = doc(db, path, FIRESTORE_PATHS.LOCK_COMPACTION);
-            const lockSnap = await transaction.get(lockRef);
-            const mainCheck = await transaction.get(mainRef);
+            const [lockSnap, mainCheck] = await Promise.all([transaction.get(lockRef), transaction.get(mainRef)]);
             const checkData = mainCheck.exists() ? mainCheck.data() : undefined;
 
             // The SDK re-runs this body when a commit's ack is lost, and
@@ -452,17 +451,23 @@ async function readVerifiedServerState(
     const { db, path, storage, isDestroyed, doc: ydoc } = ctx;
     const skip = (skippedReason: SquashResult['skippedReason']) => ({ outcome: { success: false, skippedReason } });
 
-    // Snapshot of what exists server-side right now
-    const updatesSnap = await getDocs(query(
-        collection(db, path, FIRESTORE_PATHS.UPDATES),
-        orderBy('createdAt', 'asc'),
-        limit(DEFAULTS.MAX_COMPACTION_UPDATES + 1)
-    ));
-    const historySnap = await getDocs(query(
-        collection(db, path, FIRESTORE_PATHS.HISTORY),
-        orderBy('startTime', 'asc'),
-        limit(DEFAULTS.MAX_COMPACTION_HISTORY + 1)
-    ));
+    // Snapshot of what exists server-side right now. Unlike initial sync's,
+    // these reads need no order: only lock holders move data between the
+    // three places, and the commit verifies that this squash held the lock
+    // throughout.
+    const [updatesSnap, historySnap, mainSnap] = await Promise.all([
+        getDocs(query(
+            collection(db, path, FIRESTORE_PATHS.UPDATES),
+            orderBy('createdAt', 'asc'),
+            limit(DEFAULTS.MAX_COMPACTION_UPDATES + 1)
+        )),
+        getDocs(query(
+            collection(db, path, FIRESTORE_PATHS.HISTORY),
+            orderBy('startTime', 'asc'),
+            limit(DEFAULTS.MAX_COMPACTION_HISTORY + 1)
+        )),
+        getDoc(mainRef),
+    ]);
     if (isDestroyed()) return { outcome: { success: false, error: new Error('destroyed') } };
 
     if (isNotQuiescent({
@@ -474,7 +479,6 @@ async function readVerifiedServerState(
         return skip('not-quiescent');
     }
 
-    const mainSnap = await getDoc(mainRef);
     const mainData = mainSnap.exists() ? mainSnap.data() : undefined;
 
     // The squasher must hold everything the server holds — otherwise

@@ -20,6 +20,8 @@ const server = vi.hoisted(() => {
     const blobs = new Map<string, Uint8Array>();
     /** Paths getDocFromServer read. */
     const serverReads: string[] = [];
+    /** What deleteObject fails with, if anything. */
+    const deleteFailure = { code: null as string | null };
     const join = (parts: string[]) => parts.filter(Boolean).join('/');
     const refOf = (path: string) => ({ path, id: path.split('/').pop() as string });
     const snapshotOf = (path: string) => {
@@ -32,7 +34,7 @@ const server = vi.hoisted(() => {
             data: () => data && { ...data },
         };
     };
-    return { docs, blobs, serverReads, join, refOf, snapshotOf };
+    return { docs, blobs, serverReads, deleteFailure, join, refOf, snapshotOf };
 });
 
 vi.mock('@firebase/firestore', () => {
@@ -92,7 +94,11 @@ vi.mock('@firebase/storage', () => ({
         if (!blob) throw Object.assign(new Error(r.fullPath), { code: 'storage/object-not-found' });
         return blob.slice().buffer;
     },
-    deleteObject: async (r: { fullPath: string }) => { server.blobs.delete(r.fullPath); },
+    deleteObject: async (r: { fullPath: string }) => {
+        const { code } = server.deleteFailure;
+        if (code !== null) throw Object.assign(new Error(code), { code });
+        server.blobs.delete(r.fullPath);
+    },
 }));
 
 vi.mock('../../src/locking', async (importOriginal) => ({
@@ -150,6 +156,7 @@ describe('reclaiming the blobs of offloaded updates', () => {
         server.docs.clear();
         server.blobs.clear();
         server.serverReads.length = 0;
+        server.deleteFailure.code = null;
         for (const level of ['log', 'debug', 'warn'] as const) {
             vi.spyOn(console, level).mockImplementation(() => undefined);
         }
@@ -181,5 +188,41 @@ describe('reclaiming the blobs of offloaded updates', () => {
         await runCycle(deferred);
         expect([...server.blobs.keys()].filter(p => p.includes('/large_updates/'))).toEqual([]);
         expect(server.serverReads).toEqual([`${PATH}/${FIRESTORE_PATHS.UPDATES}/foreign`]);
+    });
+
+    /**
+     * A cycle that runs while Storage is unreachable (the client just went
+     * offline) used to forget the blobs it was due to delete: nothing else
+     * ever names them, so each stayed in billed Storage for good.
+     */
+    it('keeps the blobs an unreachable Storage could not delete for the next cycle', async () => {
+        seedOffloadedUpdate('a', UID, 1);
+        const foreign = seedOffloadedUpdate('b', 'uid-peer', 2);
+        const deferred: UpdateBlobReclaim[] = [];
+        await runCycle(deferred);
+
+        server.deleteFailure.code = 'storage/retry-limit-exceeded';
+        await runCycle(deferred);
+        expect(deferred.map(blob => blob.path).sort()).toEqual([
+            `${PATH}/large_updates/a.bin`,
+            `${PATH}/large_updates/b.bin`,
+        ]);
+        // Still able to give the blob back to a re-sent pointer
+        expect(deferred.find(blob => blob.path.endsWith('/b.bin'))!.payload).toEqual(foreign);
+
+        server.deleteFailure.code = null;
+        await runCycle(deferred);
+        expect(deferred).toEqual([]);
+        expect([...server.blobs.keys()].filter(p => p.includes('/large_updates/'))).toEqual([]);
+    });
+
+    it.each(['storage/object-not-found', 'storage/unauthorized'])('does not retry a delete that failed with %s', async (code) => {
+        seedOffloadedUpdate('a', UID, 1);
+        const deferred: UpdateBlobReclaim[] = [];
+        await runCycle(deferred);
+
+        server.deleteFailure.code = code;
+        await runCycle(deferred);
+        expect(deferred).toEqual([]);
     });
 });

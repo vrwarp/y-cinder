@@ -131,25 +131,39 @@ const RECLAIM_CONCURRENCY = 8;
  *
  * Best effort, like snapshot garbage collection: a failure (including a
  * 404 from a double delete) only leaves an orphan, never fails the cycle.
+ *
+ * @returns The entries a later call should try again: Storage could not be
+ *   reached (the SDK gives up on one delete after about 2 minutes), so the
+ *   rest of the batch was not attempted either.
  */
-export async function deleteUpdateBlobs(storage: FirebaseStorage, blobs: UpdateBlobReclaim[]): Promise<void> {
+export async function deleteUpdateBlobs(storage: FirebaseStorage, blobs: UpdateBlobReclaim[]): Promise<UpdateBlobReclaim[]> {
+    const unreached: UpdateBlobReclaim[] = [];
     const reclaimNext = async (): Promise<void> => {
         for (let blob = blobs.shift(); blob !== undefined; blob = blobs.shift()) {
-            await deleteUpdateBlob(storage, blob);
+            if (!await deleteUpdateBlob(storage, blob)) {
+                unreached.push(blob, ...blobs.splice(0));
+            }
         }
     };
     await Promise.all(Array.from({ length: Math.min(RECLAIM_CONCURRENCY, blobs.length) }, reclaimNext));
+    return unreached;
 }
 
-/** Deletes one blob for deleteUpdateBlobs; never rejects. */
-async function deleteUpdateBlob(storage: FirebaseStorage, { path: blobPath, pointer, payload }: UpdateBlobReclaim): Promise<void> {
+/**
+ * Deletes one blob for deleteUpdateBlobs; never rejects.
+ *
+ * @returns false when Storage could not be reached. Any other failure is
+ *   not worth another attempt: the blob is gone, or the Storage rules deny
+ *   deleting it.
+ */
+async function deleteUpdateBlob(storage: FirebaseStorage, { path: blobPath, pointer, payload }: UpdateBlobReclaim): Promise<boolean> {
     try {
         await deleteObject(ref(storage, blobPath));
-    } catch (err) {
+    } catch (err: any) {
         console.warn(`Failed to delete update blob ${blobPath}`, err);
-        return;
+        return err?.code !== 'storage/retry-limit-exceeded';
     }
-    if (pointer === undefined || payload === undefined) return;
+    if (pointer === undefined || payload === undefined) return true;
     try {
         if ((await getDocFromServer(pointer)).exists()) {
             console.warn(`Update pointer ${pointer.id} was re-sent after its blob was reclaimed; uploading it again`);
@@ -158,4 +172,5 @@ async function deleteUpdateBlob(storage: FirebaseStorage, { path: blobPath, poin
     } catch (err) {
         console.warn(`Failed to check update blob ${blobPath} for a re-sent pointer`, err);
     }
+    return true;
 }

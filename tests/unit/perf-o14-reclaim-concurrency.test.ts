@@ -101,10 +101,29 @@ describe('deleteUpdateBlobs', () => {
         deletes[0].fail(new Error('not found'));
         deletes[1].finish();
         deletes[2].finish();
-        await expect(done).resolves.toBeUndefined();
+        await expect(done).resolves.toEqual([]);
 
         // No pointer check behind a failed delete: the blob is still there
         expect(pointerReads.sort()).toEqual(['p2', 'p3']);
         expect(uploads).toEqual(['docs/a/large_updates/2.bin']);
+    });
+
+    it('stops at the first sign that Storage is unreachable and hands back the rest', async () => {
+        const blobs = Array.from({ length: 20 }, (_, i) => entry(i));
+        const done = deleteUpdateBlobs({} as any, blobs);
+        await settle();
+        expect(deletes).toHaveLength(8);
+
+        const unreachable = Object.assign(new Error('retry limit'), { code: 'storage/retry-limit-exceeded' });
+        deletes[0].finish();
+        await settle();
+        deletes.slice(1).forEach(d => d.fail(unreachable));
+        const left = await done;
+
+        // The first finished; the 9th was the only other one ever attempted
+        expect(deletes).toHaveLength(9);
+        expect(left.map(b => b.path).sort()).toEqual(
+            Array.from({ length: 19 }, (_, i) => `docs/a/large_updates/${i + 1}.bin`).sort()
+        );
     });
 });

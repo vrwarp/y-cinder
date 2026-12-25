@@ -270,7 +270,9 @@ export async function compact(
     // pointer re-sent meanwhile has its blob back first (see
     // deleteUpdateBlobs).
     if (ctx.deferredUpdateBlobs?.length) {
-        await deleteUpdateBlobs(storage, ctx.deferredUpdateBlobs.splice(0));
+        // What an unreachable Storage kept from being deleted waits for the
+        // next cycle: forgotten here, it would stay in billed Storage for good
+        ctx.deferredUpdateBlobs.push(...await deleteUpdateBlobs(storage, ctx.deferredUpdateBlobs.splice(0)));
     }
 
     // 1. Distributed Gate: Try to become the Leader

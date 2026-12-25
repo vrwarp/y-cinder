@@ -80,6 +80,23 @@ function notifyClockOffset(offset: Promise<number>, waiter: ClockOffsetWaiter): 
   void offset.then(value => waiter.notify?.(value));
 }
 
+/** A save's wait for its write; both callbacks are cleared once destroy() abandons it */
+type AckWaiter = { resolve: ((acknowledged: boolean) => void) | null; reject: ((err: unknown) => void) | null };
+
+/**
+ * Reports a write's outcome to `waiter`. References only the waiter, for
+ * the reason given at notifyClockOffset: offline a write stays pending too.
+ */
+function notifyAck(write: Promise<unknown>, waiter: AckWaiter): void {
+  write.then(
+    () => waiter.resolve?.(true),
+    err => {
+      if (waiter.reject) waiter.reject(err);
+      else console.error("Failed to save update to Firestore", err);
+    }
+  );
+}
+
 /**
  * Yjs persistence provider for Firebase Firestore.
  * 
@@ -205,6 +222,8 @@ export class FireProvider extends ObservableV2<any> {
    * silently skipped while a save is mid-flight.
    */
   private _inflightSave: Promise<void> | null = null;
+  /** Inline writes awaiting their acknowledgement (see _acknowledged) */
+  private _ackWaiters = new Set<AckWaiter>();
   /** Consecutive save failure counter for circuit breaker */
   private _saveRetryCount = 0;
   /** P1.4 FIX: Sync retry counter for exponential backoff */
@@ -874,6 +893,37 @@ export class FireProvider extends ObservableV2<any> {
     }
 
     super.destroy();
+
+    // Writes the deadline cut off stay in the SDK's queue. Stop waiting for
+    // them: offline that would keep this provider, and the whole document
+    // with it, in memory until the connection returns.
+    for (const waiter of this._ackWaiters) {
+      const { resolve } = waiter;
+      waiter.resolve = waiter.reject = null;
+      resolve?.(false);
+    }
+  }
+
+  /**
+   * Waits for the server to acknowledge a write, or for destroy() to give
+   * up on it.
+   *
+   * @returns Whether it was acknowledged; false once abandoned.
+   * @throws The write's error when it is rejected before that.
+   */
+  private async _acknowledged(write: Promise<unknown>): Promise<boolean> {
+    const waiter: AckWaiter = { resolve: null, reject: null };
+    const settled = new Promise<boolean>((resolve, reject) => {
+      waiter.resolve = resolve;
+      waiter.reject = reject;
+    });
+    this._ackWaiters.add(waiter);
+    notifyAck(write, waiter);
+    try {
+      return await settled;
+    } finally {
+      this._ackWaiters.delete(waiter);
+    }
   }
 
   /**
@@ -1420,10 +1470,12 @@ export class FireProvider extends ObservableV2<any> {
         await restoreMissingBlob(this.storage, storagePath, update);
         console.log(`Oversized update (${update.byteLength} bytes) offloaded to Cloud Storage: ${storagePath}`);
       } else {
-        await addDoc(collection(this.db, this.path, FIRESTORE_PATHS.UPDATES), {
+        const acknowledged = await this._acknowledged(addDoc(collection(this.db, this.path, FIRESTORE_PATHS.UPDATES), {
           ...baseData,
           update: Bytes.fromUint8Array(update),
-        });
+        }));
+        // Destroyed: nothing is left to do for the write once it commits
+        if (!acknowledged) return;
       }
 
       // Reset retry counter on success

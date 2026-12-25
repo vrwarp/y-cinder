@@ -881,6 +881,10 @@ export class FireProvider extends ObservableV2<any> {
       // reached the SDK's queue only at the deadline.
       const subdocsDestroyed = destroyAllSubdocs(this.subProviders);
 
+      // Called from an 'update' listener, destroy() can run ahead of
+      // handleUpdate for the same event: let it buffer that edit first
+      if (this.doc._transactionCleanups.length > 0) await Promise.resolve();
+
       // Wait out any in-flight save: updates that arrived while it was
       // running are sitting in _pendingUpdates and would otherwise be
       // silently dropped (the in-flight save won't reschedule once

@@ -17,6 +17,8 @@ const DOWNLOAD_CONCURRENCY = 8;
 const byTime = (field) => (a, b) =>
   (a[field]?.seconds || 0) - (b[field]?.seconds || 0) || (a[field]?.nanoseconds || 0) - (b[field]?.nanoseconds || 0);
 
+const NO_COMPACTION = { source: null, data: null, error: null };
+
 function App() {
   const [docPath, setDocPath] = useState(import.meta.env.VITE_DEFAULT_DOC_PATH || 'test/doc1');
   const [projectId, setProjectId] = useState(import.meta.env.VITE_DEFAULT_PROJECT_ID || 'demo-y-cinder');
@@ -40,7 +42,7 @@ function App() {
   const [corruptedIds, setCorruptedIds] = useState(new Map()); // id -> error message
 
   // Result of the last compaction test, tagged with the combined state it ran on
-  const [compaction, setCompaction] = useState({ source: null, data: null, error: null });
+  const [compaction, setCompaction] = useState(NO_COMPACTION);
   // Bumped when a new compaction starts
   const compactionRun = useRef(0);
 
@@ -269,7 +271,9 @@ function App() {
     return extractYDocState(ydoc);
   }, [baseDoc, history, updates, selectedUpdateIds, useBaseDoc]);
 
-  // A result for other source data is not shown, so nothing needs clearing
+  // Release a result for other source data: it holds two document states. The
+  // update happens during render, so the old result is never shown
+  if (compaction.source && compaction.source !== combinedDocData) setCompaction(NO_COMPACTION);
   const current = compaction.source === combinedDocData ? compaction : null;
   const compactedDocData = current?.data ?? null;
   const compactionError = current?.error ?? null;

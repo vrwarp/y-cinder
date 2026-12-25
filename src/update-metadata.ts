@@ -33,6 +33,7 @@
  */
 
 import * as Y from "yjs";
+import * as decoding from "lib0/decoding";
 import { UpdateMetadata } from "./types";
 
 /**
@@ -41,6 +42,216 @@ import { UpdateMetadata } from "./types";
  * to avoid Firestore document bloat from massive offline merges.
  */
 const MAX_METADATA_CLIENTS = 50;
+
+type DeleteSet = ReturnType<typeof Y.decodeUpdate>['ds'];
+
+/**
+ * Skips a string, returning its length in UTF-16 units (what Yjs counts).
+ *
+ * ASCII, i.e. nearly every string in an update, is validated and measured
+ * in place. Anything else is decoded by lib0, which rejects invalid UTF-8
+ * exactly as it does for Yjs.
+ */
+function skipString(decoder: decoding.Decoder): number {
+    const start = decoder.pos;
+    const byteLength = decoding.readVarUint(decoder);
+    const { arr, pos } = decoder;
+    skipBytes(decoder, byteLength);
+    for (let i = pos; i < decoder.pos; i++) {
+        if (arr[i] > 0x7f) {
+            decoder.pos = start;
+            return decoding.readVarString(decoder).length;
+        }
+    }
+    return byteLength;
+}
+
+function skipBytes(decoder: decoding.Decoder, byteLength: number): void {
+    if (decoder.pos + byteLength > decoder.arr.length) {
+        throw new Error("Unexpected end of update");
+    }
+    decoder.pos += byteLength;
+}
+
+/** Skips a struct ID: client and clock. */
+function skipID(decoder: decoding.Decoder): void {
+    decoding.readVarUint(decoder);
+    decoding.readVarUint(decoder);
+}
+
+/** Skips a value written by lib0's writeAny. */
+function skipAny(decoder: decoding.Decoder): void {
+    const type = decoding.readUint8(decoder);
+    switch (type) {
+        case 127: // undefined
+        case 126: // null
+        case 121: // false
+        case 120: // true
+            return;
+        case 125: // integer
+            decoding.readVarInt(decoder);
+            return;
+        case 124: // float32
+            skipBytes(decoder, 4);
+            return;
+        case 123: // float64
+        case 122: // bigint
+            skipBytes(decoder, 8);
+            return;
+        case 119:
+            skipString(decoder);
+            return;
+        case 118: { // object
+            const keys = decoding.readVarUint(decoder);
+            for (let i = 0; i < keys; i++) {
+                skipString(decoder);
+                skipAny(decoder);
+            }
+            return;
+        }
+        case 117: { // array
+            const values = decoding.readVarUint(decoder);
+            for (let i = 0; i < values; i++) {
+                skipAny(decoder);
+            }
+            return;
+        }
+        case 116: // Uint8Array
+            skipBytes(decoder, decoding.readVarUint(decoder));
+            return;
+        default:
+            throw new Error(`Unknown value type ${type}`);
+    }
+}
+
+/** Skips an Item's content, returning its length in clocks. */
+function skipContent(decoder: decoding.Decoder, contentRef: number): number {
+    switch (contentRef) {
+        case 1: // ContentDeleted
+            return decoding.readVarUint(decoder);
+        case 2: { // ContentJSON
+            const length = decoding.readVarUint(decoder);
+            for (let i = 0; i < length; i++) {
+                const json = decoding.readVarString(decoder);
+                if (json !== "undefined") JSON.parse(json);
+            }
+            return length;
+        }
+        case 3: // ContentBinary
+            skipBytes(decoder, decoding.readVarUint(decoder));
+            return 1;
+        case 4: // ContentString
+            return skipString(decoder);
+        case 5: // ContentEmbed
+            JSON.parse(decoding.readVarString(decoder));
+            return 1;
+        case 6: // ContentFormat
+            skipString(decoder);
+            JSON.parse(decoding.readVarString(decoder));
+            return 1;
+        case 7: { // ContentType
+            const typeRef = decoding.readVarUint(decoder);
+            if (typeRef > 6) throw new Error(`Unknown type ref ${typeRef}`);
+            // Only YXmlElement and YXmlHook carry a name
+            if (typeRef === 3 || typeRef === 5) skipString(decoder);
+            return 1;
+        }
+        case 8: { // ContentAny
+            const length = decoding.readVarUint(decoder);
+            for (let i = 0; i < length; i++) {
+                skipAny(decoder);
+            }
+            return length;
+        }
+        case 9: // ContentDoc
+            skipString(decoder);
+            // Yjs reads properties of the options: undefined and null throw
+            if (decoder.arr[decoder.pos] >= 126) throw new Error("Subdoc without options");
+            skipAny(decoder);
+            return 1;
+        default:
+            throw new Error(`Unknown content ref ${contentRef}`);
+    }
+}
+
+/**
+ * Walks the struct section of a V1 update, leaving `decoder` at the
+ * delete-set that follows it.
+ *
+ * Yjs offers no way to the delete-set but `Y.decodeUpdate`, which keeps
+ * every struct with its content in one array, and `Y.parseUpdateMeta`
+ * still builds each struct (Item, IDs, content, a whole Y.Doc per subdoc
+ * reference) only to read its length. This walk allocates nothing for the
+ * structs, and still parses what Yjs could reject (UTF-8, JSON, value
+ * types), so it accepts no update Yjs refuses. It throws on anything it
+ * does not know: callers then ask Yjs.
+ *
+ * @param clockEnds - Receives each client's end clock, as `Y.parseUpdateMeta`
+ *                    reports it in `to`
+ */
+function skipStructs(decoder: decoding.Decoder, clockEnds?: Map<number, number>): void {
+    const clients = decoding.readVarUint(decoder);
+    for (let i = 0; i < clients; i++) {
+        const structs = decoding.readVarUint(decoder);
+        const client = decoding.readVarUint(decoder);
+        let clock = decoding.readVarUint(decoder);
+        for (let j = 0; j < structs; j++) {
+            const info = decoding.readUint8(decoder);
+            const contentRef = info & 0x1f;
+            if (info === 10 || contentRef === 0) { // Skip or GC
+                clock += decoding.readVarUint(decoder);
+                continue;
+            }
+            if ((info & 0x80) !== 0) skipID(decoder); // origin
+            if ((info & 0x40) !== 0) skipID(decoder); // right origin
+            if ((info & 0xc0) === 0) { // no origin: the parent is spelled out
+                if (decoding.readVarUint(decoder) === 1) {
+                    skipString(decoder);
+                } else {
+                    skipID(decoder);
+                }
+                if ((info & 0x20) !== 0) skipString(decoder); // parentSub
+            }
+            clock += skipContent(decoder, contentRef);
+        }
+        if (structs > 0) clockEnds?.set(client, clock);
+    }
+}
+
+/** Reads the delete-set `decoder` points at, as Yjs does. */
+function readDeleteSet(decoder: decoding.Decoder): DeleteSet {
+    const ds = Y.createDeleteSet();
+    const clients = decoding.readVarUint(decoder);
+    for (let i = 0; i < clients; i++) {
+        const client = decoding.readVarUint(decoder);
+        const ranges = decoding.readVarUint(decoder);
+        if (ranges === 0) continue;
+        let items = ds.clients.get(client);
+        if (items === undefined) {
+            items = [];
+            ds.clients.set(client, items);
+        }
+        for (let j = 0; j < ranges; j++) {
+            items.push({ clock: decoding.readVarUint(decoder), len: decoding.readVarUint(decoder) });
+        }
+    }
+    return ds;
+}
+
+/**
+ * The delete-set of a V1 update, without materializing its structs.
+ *
+ * @throws when Yjs cannot parse the update
+ */
+export function decodeDeleteSet(update: Uint8Array): DeleteSet {
+    try {
+        const decoder = decoding.createDecoder(update);
+        skipStructs(decoder);
+        return readDeleteSet(decoder);
+    } catch (e) {
+        return Y.decodeUpdate(update).ds;
+    }
+}
 
 /**
  * Result of metadata extraction.
@@ -389,7 +600,7 @@ export function deleteSetCoveredByBlobs(
             return true;
         }
         try {
-            unmerged.push(Y.decodeUpdate(blob).ds);
+            unmerged.push(decodeDeleteSet(blob));
         } catch (e) {
             // Corrupted server blob contributes nothing to coverage;
             // worst case we push a redundant (idempotent) diff.
@@ -431,7 +642,7 @@ export function deleteSetCoveredByBlobs(
  */
 export function withoutServerDeletions(diff: Uint8Array, getServerBlobs: () => Uint8Array[]): Uint8Array {
     try {
-        const diffDs = Y.decodeUpdate(diff).ds;
+        const diffDs = decodeDeleteSet(diff);
         if (diffDs.clients.size === 0) {
             return diff;
         }
@@ -447,7 +658,7 @@ export function withoutServerDeletions(diff: Uint8Array, getServerBlobs: () => U
         const serverDss: ReturnType<typeof Y.decodeUpdate>['ds'][] = [];
         for (const blob of getServerBlobs()) {
             try {
-                serverDss.push(Y.decodeUpdate(blob).ds);
+                serverDss.push(decodeDeleteSet(blob));
             } catch (e) {
                 // Corrupted server blob contributes nothing to coverage
                 continue;

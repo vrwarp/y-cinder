@@ -641,6 +641,38 @@ export function fingerprintIsRedundant(
 }
 
 /**
+ * The same verdict as {@link fingerprintIsRedundant}, for a caller with no
+ * other use for the local delete-set: the fingerprint's ranges are looked
+ * up in the struct store directly. Building the delete-set first visits
+ * every struct of the document and allocates every deleted range, even
+ * when the first range already shows that the apply is needed.
+ *
+ * @param fingerprint - The fingerprint update blob
+ * @param ydoc - The local Yjs document
+ * @returns true only when the apply is provably a no-op
+ */
+export function docHoldsFingerprint(fingerprint: Uint8Array, ydoc: Y.Doc): boolean {
+    try {
+        const { structs, ds } = Y.decodeUpdate(fingerprint);
+        if (structs.length > 0) return false;
+        for (const [client, ranges] of ds.clients) {
+            const held = ydoc.store.clients.get(client);
+            const state = Y.getState(ydoc.store, client);
+            for (const { clock, len } of ranges) {
+                const end = clock + len;
+                if (held === undefined || end > state) return false;
+                for (let i = Y.findIndexSS(held, clock); i < held.length && held[i].id.clock < end; i++) {
+                    if (!held[i].deleted) return false;
+                }
+            }
+        }
+        return true;
+    } catch (e) {
+        return false;
+    }
+}
+
+/**
  * Whether a finished transaction changed the document, i.e. integrated or
  * deleted any struct. One that did neither left the state vector and the
  * delete-set as they were and called no type observers, so a delete-set

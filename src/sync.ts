@@ -73,6 +73,7 @@ import {
     rebaseIfPending,
     isItemRedundant,
     fingerprintIsRedundant,
+    docHoldsFingerprint,
     transactionChangedDoc,
     applyItem,
     blobOf,
@@ -1010,9 +1011,9 @@ export function createSnapshotListener(ctx: SyncContext, initialVersion: number 
 
     // Each new fold carries the whole delete-set again; when the local doc
     // already holds every deletion in it, applying it is an O(delete-set)
-    // no-op (see fingerprintIsRedundant).
+    // no-op (see docHoldsFingerprint).
     const applyFingerprint = (fingerprint: Uint8Array): void => {
-        if (!fingerprintIsRedundant(fingerprint, Y.createDeleteSetFromStructStore((ydoc as any).store))) {
+        if (!docHoldsFingerprint(fingerprint, ydoc)) {
             Y.applyUpdate(ydoc, fingerprint, FIREBASE_ORIGINS.SNAPSHOT);
         }
     };

@@ -1262,9 +1262,6 @@ export function createHistoryListener(ctx: SyncContext, startAfterDoc: QueryDocu
         );
     }
 
-    // Cache local state vector for redundancy checks (P3.0 Optimization)
-    let localSVMap = Y.decodeStateVector(Y.encodeStateVector(ydoc));
-
     return onSnapshot(q, (snapshot) => {
         // Collect first, then apply in one transaction (see
         // createUpdateListener): several segments can land in a single
@@ -1300,6 +1297,11 @@ export function createHistoryListener(ctx: SyncContext, startAfterDoc: QueryDocu
 
         if (batch.length > 0) {
             const applyBatch = () => {
+                // Read per delivery, then updated incrementally: the other
+                // listeners and local edits advance the doc too, and a
+                // segment merged from updates received live is redundant.
+                const localSVMap = Y.decodeStateVector(Y.encodeStateVector(ydoc));
+
                 for (const { docId, data } of batch) {
                     try {
                         // Check redundancy using local state vector

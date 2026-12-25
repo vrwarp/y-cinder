@@ -877,6 +877,28 @@ export function createUpdateListener(ctx: SyncContext, startAfterDoc: QueryDocum
     // trigger hands them to compaction, which drains oldest-first.
     let backlog = syncedUpdateCount;
 
+    // Defined outside the snapshot callback: a closure created in there keeps
+    // the callback's whole scope alive, i.e. every inline update delivered
+    // together with the pointer, for as long as the download runs or retries.
+    const applyStoredUpdate = async (docRef: DocumentReference, storagePath: string): Promise<void> => {
+        try {
+            const buffer = await downloadWithRetry(ctx.storage, storagePath, isStopped);
+            // Listener may have stopped (or the provider been destroyed) while downloading
+            if (buffer === null || isStopped()) return;
+            Y.applyUpdate(ydoc, new Uint8Array(buffer), FIREBASE_ORIGINS.UPDATE);
+        } catch (e) {
+            // Compacted away mid-download: the blob is deleted once the
+            // pointer's deletion commits, and the fold or segment holding the
+            // update arrives through the other listeners.
+            if (isPermanentDownloadError(e) && !(await updateDocExists(docRef))) {
+                return;
+            }
+            console.error(`Failed to apply storage-backed update ${docRef.id} (quarantined)`, e);
+            ctx.corruptedDocIds?.add(docRef.id);
+            ctx.onCorruptedDocument?.(docRef.id, e instanceof Error ? e : new Error(String(e)));
+        }
+    };
+
     const unsubscribe = onSnapshot(liveUpdatesQ, (snapshot) => {
         const changes = snapshot.docChanges();
 
@@ -932,26 +954,7 @@ export function createUpdateListener(ctx: SyncContext, startAfterDoc: QueryDocum
 
                 // Handle storage-backed update (oversized diff offloaded to Cloud Storage)
                 if (plan.kind === 'download') {
-                    (async () => {
-                        try {
-                            const buffer = await downloadWithRetry(ctx.storage, data.updateStoragePath, isStopped);
-                            // Listener may have stopped (or the provider been destroyed) while downloading
-                            if (buffer === null || isStopped()) return;
-                            const update = new Uint8Array(buffer);
-                            Y.applyUpdate(ydoc, update, FIREBASE_ORIGINS.UPDATE);
-                        } catch (e) {
-                            // Compacted away mid-download: the blob is
-                            // deleted once the pointer's deletion commits,
-                            // and the fold or segment holding the update
-                            // arrives through the other listeners.
-                            if (isPermanentDownloadError(e) && !(await updateDocExists(change.doc.ref))) {
-                                return;
-                            }
-                            console.error(`Failed to apply storage-backed update ${docId} (quarantined)`, e);
-                            ctx.corruptedDocIds?.add(docId);
-                            ctx.onCorruptedDocument?.(docId, e instanceof Error ? e : new Error(String(e)));
-                        }
-                    })();
+                    applyStoredUpdate(change.doc.ref, plan.storagePath);
                     return;
                 }
 

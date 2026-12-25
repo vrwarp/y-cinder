@@ -129,8 +129,8 @@ const RECLAIM_CONCURRENCY = 8;
  * so one re-created behind a missing blob is harmless: compaction deletes
  * it unread.
  *
- * Best effort, like snapshot garbage collection: a failure (including a
- * 404 from a double delete) only leaves an orphan, never fails the cycle.
+ * Best effort, like snapshot garbage collection: a failure only leaves an
+ * orphan, never fails the cycle.
  *
  * @returns The entries a later call should try again: Storage could not be
  *   reached (the SDK gives up on one delete after about 2 minutes), so the
@@ -161,7 +161,12 @@ async function deleteUpdateBlob(storage: FirebaseStorage, { path: blobPath, poin
         await deleteObject(ref(storage, blobPath));
     } catch (err: any) {
         console.warn(`Failed to delete update blob ${blobPath}`, err);
-        return err?.code !== 'storage/retry-limit-exceeded';
+        // A missing blob can be our own doing: a delete whose response was
+        // lost, repeated by the SDK or by a later cycle. The pointer check
+        // below is still due then.
+        if (err?.code !== 'storage/object-not-found') {
+            return err?.code !== 'storage/retry-limit-exceeded';
+        }
     }
     if (pointer === undefined || payload === undefined) return true;
     try {

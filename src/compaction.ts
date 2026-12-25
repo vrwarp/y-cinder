@@ -485,9 +485,31 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
             // Segment would not fit inline — fall through to a full fold.
         }
 
+        let baseSnapshot = null as Uint8Array | null;
+        const loadBase = async (): Promise<void> => {
+            if (baseStoragePath) {
+                try {
+                    // Not named: a const of this block would stay in the frame,
+                    // and keep the blob alive, until the cycle ends.
+                    baseSnapshot = new Uint8Array(await getBytes(ref(storage, baseStoragePath)));
+                } catch (e) {
+                    console.error("Compaction failed to download base snapshot from storage", e);
+                    // Cannot safely compact without base state
+                    throw await blobDownloadError(db, e, mainRef, (data) => readMainDocState(data).baseStoragePath, baseStoragePath);
+                }
+            } else if (baseInline) {
+                baseSnapshot = baseInline.toUint8Array();
+            }
+        };
+
         // A fold merges the segments themselves, so it needs their payloads.
-        const historySnaps = prefetchedHistory ?? await getDocs(historyQ);
-        const historyTruncated = historySnaps.docs.length > DEFAULTS.MAX_COMPACTION_HISTORY;
+        // With updates to merge the fold is certain, so its base downloads
+        // meanwhile; without any, the segments decide whether one is due.
+        const [historySnaps] = await Promise.all([
+            prefetchedHistory ?? getDocs(historyQ),
+            updatesToProcess.length > 0 ? loadBase() : null,
+        ]);
+        const historyTruncated = historySnaps.size > DEFAULTS.MAX_COMPACTION_HISTORY;
         const historyDocs = historySnaps.docs.slice(0, DEFAULTS.MAX_COMPACTION_HISTORY);
 
         const historyToMerge = historyDocs
@@ -538,19 +560,8 @@ async function runLockedCycle(ctx: CompactionContext, replacedBlobs: string[]): 
         const updatesToFold = historyTruncated ? [] : updatesToProcess;
 
         // === FOLD: download base, merge all, upload new snapshot ===
-        let baseSnapshot: Uint8Array | null = null;
-        if (baseStoragePath) {
-            try {
-                // Not named: a const of this block would stay in the frame,
-                // and keep the blob alive, until the cycle ends.
-                baseSnapshot = new Uint8Array(await getBytes(ref(storage, baseStoragePath)));
-            } catch (e) {
-                console.error("Compaction failed to download base snapshot from storage", e);
-                // Cannot safely compact without base state
-                throw await blobDownloadError(db, e, mainRef, (data) => readMainDocState(data).baseStoragePath, baseStoragePath);
-            }
-        } else if (baseInline) {
-            baseSnapshot = baseInline.toUint8Array();
+        if (updatesToProcess.length === 0) {
+            await loadBase();
         }
 
         // GC (default on) rewrites the merged result so deleted-item content

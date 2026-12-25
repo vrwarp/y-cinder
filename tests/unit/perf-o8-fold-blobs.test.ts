@@ -384,3 +384,36 @@ describe('memory held by a fold', () => {
         ]);
     });
 });
+
+describe('base snapshot download', () => {
+    const baseDownloads = () => fake.log.filter(l => l.startsWith('download:') && l.includes('/snapshot_v'));
+
+    it('runs beside the history query of a fold', async () => {
+        const w = writer();
+        await foldTwice(w);
+        let downloadingDuringQuery = 0;
+        fake.onQuery = async (path) => {
+            if (!path.endsWith('/history')) return;
+            await settle(() => baseDownloads().length > 0);
+            downloadingDuringQuery = baseDownloads().length;
+        };
+
+        const result = await compact(context());
+
+        expect(result).toMatchObject({ success: true, type: 'snapshot' });
+        expect(downloadingDuringQuery).toBe(1);
+        expect(baseDownloads()).toHaveLength(1);
+    });
+
+    it('is skipped when there is nothing to fold', async () => {
+        const w = writer();
+        await foldTwice(w);
+        await compact(context({ maxDeleteSetFieldBytes: 0 }));
+        fake.log.length = 0;
+
+        const result = await compact(context({ historyFoldThreshold: 8 }));
+
+        expect(result).toMatchObject({ success: true, type: 'none' });
+        expect(baseDownloads()).toHaveLength(0);
+    });
+});

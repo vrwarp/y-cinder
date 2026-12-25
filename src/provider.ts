@@ -776,6 +776,14 @@ export class FireProvider extends ObservableV2<any> {
   private _stopSyncing(): void {
     this._epochFenced = true;
 
+    // No local edit is saved from here on (see saveToFirestore), and the
+    // doc itself holds them all: buffering them would retain every edit a
+    // second time until destroy().
+    this.doc.off('update', this.handleUpdate);
+    this.doc.off('afterTransactionCleanup', this.handleTransactionCleanup);
+    this._pendingUpdates = [];
+    this._pendingSince = null;
+
     if (this._debounceTimerId) {
       clearTimeout(this._debounceTimerId);
       this._debounceTimerId = null;
@@ -1459,8 +1467,8 @@ export class FireProvider extends ObservableV2<any> {
     if (this._inflightSave) return this._inflightSave;
     if (this._pendingUpdates.length === 0) return Promise.resolve();
     // Epoch fence: after a squash, old-epoch updates would be ignored by
-    // every other client anyway. The buffered updates stay in memory and
-    // are surfaced through the 'epoch-changed' / 'squashed' payload.
+    // every other client anyway. They stay in the doc, whose full state the
+    // 'epoch-changed' / 'squashed' payload surfaces.
     if (this._epochFenced) return Promise.resolve();
 
     this._inflightSave = this._executeSave().finally(() => {

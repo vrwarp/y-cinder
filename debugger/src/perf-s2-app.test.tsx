@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React from 'react';
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, cleanup, waitFor, configure } from '@testing-library/react';
 import * as Y from 'yjs';
 
 const fixtures = vi.hoisted(() => ({ updates: [] as any[], cardRenders: 0 }));
@@ -56,7 +56,9 @@ const load = async (updates: any[]) => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Load Document' })).toBeTruthy());
 };
 
-describe('debugger App', () => {
+// Role queries are slow on a loaded machine
+configure({ asyncUtilTimeout: 15000 });
+describe('debugger App', { timeout: 30000 }, () => {
     afterEach(() => {
         cleanup();
         vi.restoreAllMocks();

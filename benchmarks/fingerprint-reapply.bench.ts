@@ -268,6 +268,7 @@ describe('delete-set fingerprint re-applied on every start / fold delivery', () 
                 version,
                 epoch: 0,
                 stateVector: toBase64(svBytes),
+                stateVectorContiguous: true,
                 snapshotStoragePath: `snapshots/v${version}`,
                 deleteSet: inlineBytes(fingerprint),
             };

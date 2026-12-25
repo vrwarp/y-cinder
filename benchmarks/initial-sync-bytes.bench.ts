@@ -215,6 +215,7 @@ function installServer(st: ServerState): { inlineBytes: number; storageBytes: nu
     server.main = {
         snapshotStoragePath: snapPath,
         stateVector: toBase64(st.stateVector),
+        stateVectorContiguous: true,
         deleteSet: inline(st.fingerprint),
         version: 1,
     };
